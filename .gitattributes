@@ -1,0 +1,6 @@
+# Shell scripts and Docker build inputs must remain usable on Linux after a
+# Windows checkout, including the files copied into the MongoDB image.
+scripts/mongodb/*.sh text eol=lf
+infra/mongodb/*.tftpl text eol=lf
+docker/mongodb/* text eol=lf
+.github/workflows/*.yml text eol=lf

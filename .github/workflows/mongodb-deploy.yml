@@ -1,0 +1,101 @@
+name: Build and deploy MongoDB
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'docker/mongodb/**'
+      - 'scripts/mongodb/**'
+      - '.github/workflows/mongodb-deploy.yml'
+  pull_request:
+    paths:
+      - 'docker/mongodb/**'
+      - 'scripts/mongodb/**'
+      - 'infra/mongodb/**'
+      - 'compose.mongodb.yaml'
+      - '.github/workflows/mongodb-deploy.yml'
+      - 'tests/test_mongodb_pipeline.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mongodb-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate scripts
+        run: |
+          bash -n scripts/mongodb/*.sh
+          bash -n infra/mongodb/user-data.sh.tftpl
+          python3 -m unittest discover -s tests -p test_mongodb_pipeline.py
+          node --check docker/mongodb/init-app.js
+          node --check docker/mongodb/healthcheck.js
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.13.5
+      - name: Validate Terraform
+        working-directory: infra/mongodb
+        run: |
+          terraform fmt -check
+          terraform init -backend=false
+          terraform validate
+      - name: Build image
+        run: docker build --pull --platform linux/amd64 -t appliance-mongodb:ci docker/mongodb
+      - name: Verify authentication, app permissions and data persistence
+        run: bash scripts/mongodb/smoke-test.sh appliance-mongodb:ci
+      - name: Save verified image
+        if: github.event_name != 'pull_request'
+        run: docker save appliance-mongodb:ci | gzip > mongodb-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: mongodb-image
+          path: mongodb-image.tar.gz
+          retention-days: 1
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'ap-northeast-2' }}
+      AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+      ECR_REPOSITORY_URL: ${{ vars.ECR_REPOSITORY_URL }}
+      MONGODB_INSTANCE_ID: ${{ vars.MONGODB_INSTANCE_ID }}
+      AWS_PAGER: ''
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check deployment configuration
+        run: |
+          : "${AWS_ROLE_ARN:?Set AWS_ROLE_ARN in repository Variables}"
+          : "${ECR_REPOSITORY_URL:?Set ECR_REPOSITORY_URL in repository Variables}"
+          : "${MONGODB_INSTANCE_ID:?Set MONGODB_INSTANCE_ID in repository Variables}"
+      - uses: actions/download-artifact@v4
+        with:
+          name: mongodb-image
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+      - name: Push the verified image and deploy by digest
+        run: |
+          docker load -i mongodb-image.tar.gz
+          tag="${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker tag appliance-mongodb:ci "$ECR_REPOSITORY_URL:$tag"
+          docker push "$ECR_REPOSITORY_URL:$tag"
+          repository="${ECR_REPOSITORY_URL#*/}"
+          digest=$(aws ecr describe-images --repository-name "$repository" --image-ids "imageTag=$tag" --query 'imageDetails[0].imageDigest' --output text)
+          python3 scripts/mongodb/send-deploy.py --image "$ECR_REPOSITORY_URL@$digest"
+          echo "Deployed MongoDB: $ECR_REPOSITORY_URL@$digest" >> "$GITHUB_STEP_SUMMARY"

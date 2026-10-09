@@ -1,0 +1,26 @@
+services:
+  mongodb:
+    build: ./docker/mongodb
+    image: appliance-mongodb:local
+    restart: unless-stopped
+    ports:
+      - "0.0.0.0:27017:27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:?set in .mongo.env}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:?set in .mongo.env}
+      MONGO_INITDB_DATABASE: ${MONGODB_DATABASE:-appliance_agent}
+      MONGODB_APP_USERNAME: ${MONGODB_APP_USERNAME:?set in .mongo.env}
+      MONGODB_APP_PASSWORD: ${MONGODB_APP_PASSWORD:?set in .mongo.env}
+    volumes:
+      - mongodb_data:/data/db
+      - mongodb_config:/data/configdb
+    stop_grace_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  mongodb_data:
+  mongodb_config:

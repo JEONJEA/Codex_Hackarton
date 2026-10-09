@@ -1,0 +1,35 @@
+#!/bin/bash
+set -Eeuo pipefail
+dnf install -y docker xfsprogs python3 util-linux
+systemctl enable --now amazon-ssm-agent
+device=/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${volume_id}
+for attempt in $(seq 1 120); do
+  [[ -b "$device" ]] && break
+  sleep 5
+done
+[[ -b "$device" ]] || { echo 'EBS device did not attach'; exit 1; }
+# Only initialize a new, blank volume. Never reformat an existing filesystem.
+if ! blkid "$device" >/dev/null 2>&1; then mkfs.xfs "$device"; fi
+[[ $(blkid -s TYPE -o value "$device") == xfs ]] || { echo 'Expected XFS'; exit 1; }
+mkdir -p /srv/mongodb
+uuid=$(blkid -s UUID -o value "$device")
+echo "UUID=$uuid /srv/mongodb xfs defaults 0 2" >> /etc/fstab
+mount /srv/mongodb
+mkdir -p /srv/mongodb/data /srv/mongodb/config /opt/appliance-mongodb
+mkdir -p /etc/docker /etc/systemd/system/docker.service.d
+cat > /etc/docker/daemon.json <<'JSON'
+{"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"}}
+JSON
+cat > /etc/systemd/system/docker.service.d/mongodb-volume.conf <<'UNIT'
+[Unit]
+RequiresMountsFor=/srv/mongodb
+UNIT
+cat > /etc/appliance-mongodb.conf <<'CONF'
+AWS_REGION='${aws_region}'
+SECRET_ARN='${secret_arn}'
+ECR_REPOSITORY_URL='${repository}'
+CONF
+chmod 600 /etc/appliance-mongodb.conf
+systemctl daemon-reload
+systemctl enable --now docker
+touch /opt/appliance-mongodb/bootstrap-ready
