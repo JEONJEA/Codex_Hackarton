@@ -1,0 +1,256 @@
+"""LangGraph 워크플로
+
+  validate_input → identify_fault → retrieve(RAG) → judge → safety_guard → respond
+
+고장 정보가 부족하면 ask_user(interrupt)로 되묻는다. 선택한 브랜드·분류는 변경하지 않는다.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+import logging
+from time import perf_counter
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
+
+from . import prompts
+from .catalog import find_code
+from .config import MAX_ASKS_PER_STEP, MIN_EVIDENCE_SCORE, SEARCH_TOP_K
+from .prompts import format_evidence
+from .report import render_answer, report_attachment, write_report
+from .retriever import Retriever
+from .safety import find_triggers
+from .schemas import DiagnosisRequest, FaultResult, VerdictResult
+from .state import AgentState
+from .word_mcp import WordWriter
+
+COMMON_PRODUCT = "공통"
+logger = logging.getLogger(__name__)
+
+
+def _conversation(messages: list[AnyMessage]) -> str:
+    """메시지 목록을 '사용자: … / 상담원: …' 형태의 대화 텍스트로 합친다 (LLM 입력용)."""
+    lines = []
+    for m in messages:
+        role = "사용자" if isinstance(m, HumanMessage) else "상담원"
+        lines.append(f"{role}: {m.text}")
+    return "\n".join(lines)
+
+
+def _user_texts(state: AgentState) -> list[str]:
+    """대화에서 사용자가 입력한 문장만 뽑는다 (안전 규칙의 위험 증상 검사용)."""
+    return list(dict.fromkeys([
+        *([state["symptom"]] if state.get("symptom") else []),
+        *[m.text for m in state.get("messages", []) if isinstance(m, HumanMessage)],
+    ]))
+
+
+def _clarify(step: str, question: str | None, fallback: str) -> dict:
+    """되묻기 상태를 만든다. LLM이 질문을 못 만들면 기본 질문(fallback)을 쓴다."""
+    return {"clarify": {"step": step, "question": question or fallback}}
+
+
+def build_graph(
+    llm: BaseChatModel,
+    retriever: Retriever,
+    word: WordWriter,
+    checkpointer: BaseCheckpointSaver | None = None,
+):
+    """LLM, 매뉴얼 검색기, Word MCP 클라이언트를 주입받아 고장 진단 LangGraph를 구성·컴파일한다."""
+    async def structured(schema, system: str, state: AgentState):
+        """시스템 프롬프트 + 지금까지의 대화를 LLM에 넣고 schema 형태(structured output)로 결과를 받는다."""
+        chain = llm.with_structured_output(schema)
+        started = perf_counter()
+        convo = _conversation(state.get("messages", [])) or "\n".join(_user_texts(state))
+        out = await chain.ainvoke([SystemMessage(system), HumanMessage(convo)])
+        logger.info("LLM schema=%s duration_ms=%.0f", schema.__name__, (perf_counter() - started) * 1000)
+        return out
+
+    # ---------------- nodes ----------------
+    def validate_input(state: AgentState) -> dict:
+        """CLI·직접 그래프 호출에도 API와 동일한 조합 검증을 적용한다."""
+        req = DiagnosisRequest.model_validate({k: state.get(k) for k in
+                                              ("brand", "category", "error_code", "symptom")})
+        return {"brand": req.brand, "category": req.category, "error_code": req.error_code,
+                "symptom": req.symptom, "ask_counts": {}, "clarify": None, "evidence": []}
+
+    async def identify_fault(state: AgentState) -> dict:
+        """등록된 코드는 직접 조회한다. 자연어 증상·모호한 코드는 AI로 정리한다."""
+        entry = find_code(state["brand"], state["category"], state.get("error_code"))
+        texts = _user_texts(state)
+        if entry and len(entry["meanings"]) == 1:
+            return {"fault": {"name": entry["meanings"][0], "error_code": entry["code"],
+                              "symptom": "\n".join(texts) or None}, "clarify": None}
+        if not any(t.strip() for t in texts):
+            question = (f"{entry['code']}는 제품·발생 상황에 따라 의미가 달라요. 설치 직후인지, 어떤 동작 중 발생했는지 알려주세요."
+                        if entry else "에러코드를 선택하거나 어떤 증상인지 알려주세요.")
+            return {"fault": {"name": None, "error_code": state.get("error_code"), "symptom": None},
+                    **_clarify("identify_fault", question, question)}
+        out: FaultResult = await structured(
+            FaultResult,
+            prompts.FAULT_PROMPT.format(brand=state["brand"], category=state["category"],
+                                       error_code=state.get("error_code") or "미선택",
+                                       meanings=" / ".join(entry["meanings"]) if entry else "등록 코드 없음"),
+            state,
+        )
+        fault = {"name": out.fault_name or out.symptom,
+                 "error_code": state.get("error_code") or out.error_code,
+                 "symptom": out.symptom or "\n".join(texts)}
+        if out.sufficient:
+            return {"fault": fault, "clarify": None}
+        return {
+            "fault": fault,
+            **_clarify("identify_fault", out.question, "어떤 증상인지, 화면에 표시된 에러코드가 있는지, 언제부터 어떤 상황에서 생기는지 알려주세요."),
+        }
+
+    async def retrieve(state: AgentState) -> dict:
+        """[노드 4] 해당 카테고리·상품(+공통) 매뉴얼을 RAG 검색하고, 유사도 기준 미만은 근거에서 제외한다."""
+        f = state["fault"]
+        query = " ".join(x for x in [f.get("error_code"), f.get("name"), f.get("symptom")] if x)
+        started = perf_counter()
+        # 모델을 확정하지 않은 상담은 해당 제조사의 제품 분류 공통 안내만 사용한다.
+        hits = await retriever.search(query, state["category"], state.get("product") or COMMON_PRODUCT,
+                                      SEARCH_TOP_K, brand=state["brand"])
+        allowed_brands = {"공통"} if state["brand"] == "모름" else {state["brand"], "공통"}
+        allowed_products = {COMMON_PRODUCT}
+        if state.get("product"):
+            allowed_products.add(state["product"])
+        hits = [h for h in hits if h["score"] >= MIN_EVIDENCE_SCORE
+                and h.get("brand") in allowed_brands and h.get("category") == state["category"]
+                and h.get("product") in allowed_products]
+        logger.info("RAG duration_ms=%.0f hits=%d", (perf_counter() - started) * 1000, len(hits))
+        evidence = [
+            {"id": i, **h}
+            for i, h in enumerate(hits, 1)
+        ]
+        return {"evidence": evidence}
+
+    async def judge(state: AgentState) -> dict:
+        """[노드 5] 검색된 공식 문서만 근거로 자가 조치/AS 필요/판단 불가를 판단한다. 근거 번호 없는 조치는 버린다."""
+        evidence = state.get("evidence", [])
+        if not evidence:
+            return {
+                "verdict": {
+                    "decision": "UNDETERMINED",
+                    "summary": ("고장 정보가 부족해 판단하지 못했습니다. 에러코드 또는 구체적인 증상으로 새 진단을 시작해주세요."
+                                if state.get("clarify") else "이 제품·증상에 해당하는 공식 문서를 찾지 못해 판단하지 않았습니다. 제조사 AS 상담을 권장합니다."),
+                    "reason": "고장 정보 부족" if state.get("clarify") else "검색된 공식 근거 없음",
+                    "steps": [],
+                    "as_reason": None,
+                }
+            }
+        f = state["fault"]
+        out: VerdictResult = await structured(
+            VerdictResult,
+            prompts.JUDGE_PROMPT.format(
+                brand=state["brand"],
+                category=state["category"],
+                product=state.get("product") or state.get("model_code") or "미상",
+                fault_name=f.get("name"),
+                error_code=f.get("error_code") or "없음",
+                symptom=f.get("symptom") or "미입력",
+                evidence=format_evidence(evidence),
+            ),
+            state,
+        )
+        # 근거 번호가 없거나 존재하지 않는 번호만 인용한 단계는 버린다
+        valid_ids = {e["id"] for e in evidence}
+        steps = []
+        for s in out.steps:
+            cites = [c for c in s.citations if c in valid_ids]
+            if cites:
+                steps.append({"instruction": s.instruction, "citations": cites})
+        decision = out.decision
+        if decision == "SELF_FIX" and not steps:
+            decision = "UNDETERMINED"
+        return {
+            "verdict": {
+                "decision": decision,
+                "summary": out.summary,
+                "reason": out.reason,
+                "steps": steps,
+                "as_reason": out.as_reason,
+                "safety_triggers": ["전문 수리가 필요한 부품 관련 (AI 판단)"] if out.dangerous_action else [],
+            }
+        }
+
+    def safety_guard(state: AgentState) -> dict:
+        """[노드 6] 위험 조치·위험 증상 키워드가 있으면 LLM 판단과 무관하게 'AS 필요'로 바꾸고 위험한 조치 단계를 제거한다."""
+        v = dict(state["verdict"])
+        fault = state.get("fault") or {}
+        triggers = list(v.get("safety_triggers", []))
+        triggers += find_triggers(
+            action_texts=[s["instruction"] for s in v["steps"]] + [fault.get("name") or ""],
+            user_texts=_user_texts(state),
+        )
+        if not triggers:
+            return {}
+        v["safety_triggers"] = list(dict.fromkeys(triggers))
+        if v["decision"] != "AS_REQUIRED":
+            v["decision"] = "AS_REQUIRED"
+            v["summary"] = "사용자가 직접 다루면 위험한 부분이 관련되어 있어 즉시 사용을 멈추고 AS를 받으셔야 합니다."
+            v["as_reason"] = v.get("as_reason") or "안전 규칙(전원부·냉매·내부 분해·위험 증상)에 해당"
+            # 자가 조치용으로 만든 단계(덮개 열기, 청소 등)는 위험 상황에서 따라 하면 안 되므로 모두 버린다.
+            # (LLM이 처음부터 AS_REQUIRED로 판단해 만든 'AS 전 안전 조치'는 이 분기에 오지 않으므로 유지된다)
+            v["steps"] = []
+        return {"verdict": v}
+
+    async def respond(state: AgentState) -> dict:
+        """[노드 7] 답변을 만들고, Word MCP로 생성한 진단 결과서(.docx)를 최종 AI 메시지에 첨부한다."""
+        answer = render_answer(state)
+        started = perf_counter()
+        path = await write_report(state, word)
+        logger.info("Word report duration_ms=%.0f", (perf_counter() - started) * 1000)
+        attachment = report_attachment(path, datetime.now())
+        text = f"{answer}\n\n📄 진단 결과서({attachment['filename']})를 첨부했습니다."
+        # AI 메시지 = 텍스트 블록 + Word 파일 블록
+        message = AIMessage(content=[{"type": "text", "text": text}, attachment])
+        return {"messages": [message], "report_path": path}
+
+    def ask_user(state: AgentState) -> Command:
+        """[노드] interrupt로 사용자에게 질문하고, 답변을 대화에 추가한 뒤 질문했던 단계로 되돌아간다."""
+        c = state["clarify"]
+        answer = interrupt({"step": c["step"], "question": c["question"]})
+        counts = dict(state.get("ask_counts", {}))
+        counts[c["step"]] = counts.get(c["step"], 0) + 1
+        return Command(
+            goto=c["step"],
+            update={"messages": [AIMessage(c["question"]), HumanMessage(str(answer))], "clarify": None, "ask_counts": counts},
+        )
+
+    # ---------------- routing ----------------
+    def after(step: str, next_node: str, fallback: str | None = None):
+        """분류 노드 다음 경로를 정하는 라우터를 만든다: 되묻기 필요 → ask_user, 횟수 초과 → fallback, 그 외 → next_node."""
+        def route(state: AgentState) -> str:
+            """현재 상태를 보고 다음 노드 이름을 반환한다."""
+            if state.get("clarify"):
+                if state.get("ask_counts", {}).get(step, 0) < MAX_ASKS_PER_STEP:
+                    return "ask_user"
+                if fallback:
+                    return fallback
+            return next_node
+
+        return route
+
+    g = StateGraph(AgentState)
+    g.add_node("validate_input", validate_input)
+    g.add_node("identify_fault", identify_fault)
+    g.add_node("retrieve", retrieve)
+    g.add_node("judge", judge)
+    g.add_node("safety_guard", safety_guard)
+    g.add_node("respond", respond)
+    g.add_node("ask_user", ask_user, destinations=("identify_fault",))
+
+    g.add_edge(START, "validate_input")
+    g.add_edge("validate_input", "identify_fault")
+    g.add_conditional_edges("identify_fault", after("identify_fault", "retrieve", fallback="judge"),
+                            ["ask_user", "retrieve", "judge"])
+    g.add_edge("retrieve", "judge")
+    g.add_edge("judge", "safety_guard")
+    g.add_edge("safety_guard", "respond")
+    g.add_edge("respond", END)
+    return g.compile(checkpointer=checkpointer)

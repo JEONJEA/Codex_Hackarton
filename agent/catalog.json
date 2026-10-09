@@ -1,0 +1,35 @@
+{
+  "brands": ["삼성", "LG", "모름"],
+  "categories": ["세탁기", "에어컨"],
+  "source_url": "https://www.lge.co.kr/support/solutions-20154389991658",
+  "error_codes": {
+    "LG": {
+      "에어컨": [
+        {"code": "CH04", "aliases": ["04"], "label": "배수 불량 / 만수 감지", "meanings": ["배수 불량 / 만수 감지"]},
+        {"code": "CH05", "aliases": ["05"], "label": "통신 에러", "meanings": ["실내기·실외기 통신 이상"]},
+        {"code": "E0", "aliases": [], "label": "통신 에러", "meanings": ["실내기·실외기 통신 이상"]},
+        {"code": "CH53", "aliases": ["53"], "label": "통신 에러", "meanings": ["실내기·실외기 통신 이상"]},
+        {"code": "CH07", "aliases": ["07"], "label": "냉난방 동시 운전 에러", "meanings": ["냉방·난방 운전 모드 충돌"]},
+        {"code": "CH38", "aliases": ["38"], "label": "냉매 부족 / 센서 불량 에러", "meanings": ["냉매 부족 관련 점검"]},
+        {"code": "F4", "aliases": [], "label": "냉매 부족 또는 시운전 냉매 흐름 이상", "meanings": ["냉매 부족 관련 점검", "시운전 중 냉매 흐름 이상"]},
+        {"code": "CH54", "aliases": ["54"], "label": "RST 역상 감지", "meanings": ["역상 감지"]},
+        {"code": "CH61", "aliases": ["61"], "label": "실외 배관 온도 / 과열 보호", "meanings": ["온도 상승으로 인한 과열 보호"]},
+        {"code": "P4", "aliases": [], "label": "과열 방지 보호", "meanings": ["온도 상승으로 인한 과열 보호"]},
+        {"code": "P6", "aliases": [], "label": "과열 방지 보호", "meanings": ["온도 상승으로 인한 과열 보호"]},
+        {"code": "P7", "aliases": [], "label": "과열 방지 보호", "meanings": ["온도 상승으로 인한 과열 보호"]},
+        {"code": "P8", "aliases": [], "label": "과열 방지 보호", "meanings": ["온도 상승으로 인한 과열 보호"]},
+        {"code": "CH34", "aliases": ["34"], "label": "고압 과다 상승", "meanings": ["고압 과다 상승 / 과열 보호"]},
+        {"code": "CH66", "aliases": ["66"], "label": "오결선 / 오배관", "meanings": ["통신선 결선 또는 배관 연결 이상"]},
+        {"code": "CH10", "aliases": ["10"], "label": "실내 팬 구속", "meanings": ["실내 팬 동작 불량"]},
+        {"code": "E6", "aliases": [], "label": "실내 팬 구속", "meanings": ["실내 팬 동작 불량"]},
+        {"code": "CH67", "aliases": ["67"], "label": "실외 팬 구속", "meanings": ["실외 팬 동작 불량"]},
+        {"code": "EF", "aliases": [], "label": "실외 팬 구속", "meanings": ["실외 팬 동작 불량"]},
+        {"code": "CH90", "aliases": ["90"], "label": "시운전 냉매 흐름 불량", "meanings": ["시운전 중 냉매 흐름 이상"]},
+        {"code": "CH91", "aliases": ["91"], "label": "시운전 냉매 흐름 불량", "meanings": ["시운전 중 냉매 흐름 이상"]},
+        {"code": "CH93", "aliases": ["93"], "label": "실외기 전원 / 통신 이상", "meanings": ["실외기 전원 또는 통신 이상"]},
+        {"code": "CH237", "aliases": ["237"], "label": "통신 에러", "meanings": ["실외기 전원 또는 통신 이상"]},
+        {"code": "CH238", "aliases": ["238"], "label": "통신 에러", "meanings": ["실외기 전원 또는 통신 이상"]}
+      ]
+    }
+  }
+}

@@ -1,0 +1,37 @@
+[project]
+name = "appliance-agent"
+version = "0.1.0"
+description = "가전제품 고장 진단 및 자가 조치·AS 안내 LangGraph Agent"
+readme = "README.md"
+authors = [
+    { name = "ysy5491", email = "a57524424@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "chromadb>=1.5.9",
+    "fastapi>=0.142.2",
+    "langchain-core>=1.6.6",
+    "langchain-openai>=1.6.7",
+    "langchain-text-splitters>=1.1.3",
+    "langgraph>=1.2.13",
+    "mcp[cli]>=2.3.0",
+    "openai>=3.24.0",
+    "pydantic>=2.13.5",
+    "pypdf>=6.19.0",
+    "pymongo>=4.13",
+    "python-docx>=1.2.0",
+    "python-dotenv>=1.2.4",
+    "uvicorn[standard]>=0.54.0",
+]
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.1",
+    "pytest>=8",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
