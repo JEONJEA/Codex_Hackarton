@@ -51,6 +51,13 @@ def _refs(ids: list[int]) -> str:
     return " ".join(f"[{i}]" for i in dict.fromkeys(ids))
 
 
+def _evidence_status(state: AgentState) -> str:
+    if state["verdict"].get("safety_triggers"):
+        return ("사용 중지 안내는 상담에서 확인한 위험을 예방하기 위한 것입니다. "
+                "현재 증상의 원인이나 수리 방법을 뒷받침하는 공식 자료는 이 결과에 연결하지 않았습니다.")
+    return "이 결과에 연결된 공식 근거가 없습니다. 원인이나 수리 방법을 확정하지 않습니다."
+
+
 def _detail_sections(state: AgentState) -> list[tuple[str, list[str]]]:
     """웹·Word가 같은 설명, 사용 여부, 한계, 조치, 연락처를 사용한다."""
     v = state["verdict"]
@@ -59,17 +66,20 @@ def _detail_sections(state: AgentState) -> list[tuple[str, list[str]]]:
     usage_text = v.get("usage_guidance") or "현재 정보만으로 계속 사용해도 되는지 판단할 수 없습니다. 제조사에 사용 여부를 확인해 주세요."
     sections = [("사용 여부와 우선 대응", [
         f"{USAGE_LABEL[usage]}: {usage_text}",
-        *((["시스템 안전 규칙: " + ", ".join(safety)]) if safety else []),
         *((["공식 근거: " + _refs(v.get("usage_citations", []))]) if v.get("usage_citations") else []),
     ])]
     sections.append(("문제 설명과 판단 이유", [
         v.get("explanation") or "추가적인 원인 설명은 확인되지 않았습니다.",
-        "판단 이유: " + v.get("reason", "근거가 충분하지 않습니다."),
-        *((["판단에 사용한 근거: " + _refs(v["evidence_citations"])]) if v.get("evidence_citations") else []),
+        *(["판단 이유: " + v.get("reason", "근거가 충분하지 않습니다.")] if not safety else []),
+        *(([("공식 자료의 설명에 대한 근거: " if safety else "판단에 사용한 근거: ") + _refs(v["evidence_citations"])]) if v.get("evidence_citations") else []),
     ]))
+    if safety:
+        # 위험 안내의 각 문장은 한 곳에서만 표시한다. 웹과 Word가 같은 섹션을 사용한다.
+        sections = [sections[1], ("현재 대응", [f"{USAGE_LABEL[usage]}: {usage_text}"])]
     limitations = list(v.get("limitations", []))
     if not state.get("model_code"):
-        limitations.append("모델명과 세부 제품 유형은 확정하지 않았습니다. 특정 모델·유형에만 해당하는 안내는 적용 조건을 확인해야 합니다.")
+        limitations.append("모델명과 세부 제품 유형은 확인되지 않았습니다." if safety else
+                           "모델명과 세부 제품 유형은 확정하지 않았습니다. 특정 모델·유형에만 해당하는 안내는 적용 조건을 확인해야 합니다.")
     if limitations:
         sections.append(("확인되지 않은 사항", list(dict.fromkeys(limitations))))
     steps = v.get("steps", [])
@@ -80,10 +90,14 @@ def _detail_sections(state: AgentState) -> list[tuple[str, list[str]]]:
             for key, label in [("condition", "적용 조건 및 주의사항"), ("check", "조치 후 확인"), ("stop_condition", "중단 및 AS 기준")]:
                 if step.get(key):
                     lines.append(f"   {label}: {step[key]}")
-        sections.append(("단계별 조치" if v["decision"] == "SELF_FIX" else "공식 자료에 따른 AS 전 대응", lines))
-    else:
+        section = ("공식 자료에 따른 AS 전 대응", lines)
+        if safety:
+            # 사전 대응을 먼저 읽고 현재 사용 상태 및 AS 안내로 이어지게 한다.
+            sections.insert(1, section)
+        else:
+            sections.append(("단계별 조치" if v["decision"] == "SELF_FIX" else section[0], lines))
+    elif not safety:
         sections.append(("현재 대응", [
-            "사용을 중지하고 전문 점검을 요청해 주세요. 직접 수리하거나 시험 운전을 하지 마세요." if safety else
             "직접 수리 대신 전문 점검을 요청해 주세요. 제조사에 제품 정보와 증상을 전달하고 점검 전 대응을 확인해 주세요." if v["decision"] == "AS_REQUIRED" else
             "현재 안내할 수 있는 근거가 충분한 자가 조치가 없습니다. 제조사에 제품 정보와 증상을 전달하고 점검 방법을 확인해 주세요."
         ]))
@@ -105,9 +119,12 @@ def render_answer(state: AgentState) -> str:
         lines += [f"**{title}**", *paragraphs, ""]
     refs = _references(state)
     if refs:
-        lines += ["**판단에 사용한 공식 자료**", *[f"[{e['id']}] {_cite(e)}" for e in refs]]
+        title = "문제 설명·사전 대응에 참고한 공식 자료" if v.get("safety_triggers") else "판단에 사용한 공식 자료"
+        lines += [f"**{title}**", *[f"[{e['id']}] {_cite(e)}" for e in refs]]
+        if v.get("safety_triggers"):
+            lines.append("위 자료는 문제 설명과 사전 대응의 근거입니다. 사용 중지와 AS 안내는 위험 예방을 위한 별도 판단입니다.")
     else:
-        lines += ["**근거 확인 상태**", "이 결과에 연결된 공식 근거가 없습니다. 원인이나 수리 방법을 확정하지 않습니다."]
+        lines += ["**근거 확인 상태**", _evidence_status(state)]
     return "\n".join(lines).strip()
 
 
@@ -116,14 +133,15 @@ def build_report_blocks(state: AgentState, now: datetime) -> list[tuple]:
     blocks = [
         ("heading", "가전제품 고장 상담 결과서", 1),
         ("paragraph", f"작성일시: {now:%Y-%m-%d %H:%M}"),
-        ("paragraph", "입력한 제품 정보와 증상을 바탕으로 공식 자료를 검토한 상담 결과입니다. 판단 이유와 적용 조건, 현재 할 수 있는 대응을 안내합니다."),
+        ("paragraph", "입력한 증상에 따른 안전 안내와 점검 필요 여부를 정리한 상담 결과입니다." if v.get("safety_triggers") else
+         "입력한 제품 정보와 증상을 바탕으로 공식 자료를 검토한 상담 결과입니다. 판단 이유와 적용 조건, 현재 할 수 있는 대응을 안내합니다."),
         ("heading", "진단 요약", 2),
         ("paragraph", f"{DECISION_LABEL[v['decision']]}: {v['summary']}"),
         ("heading", "제품 정보와 상담 내용", 2),
         ("table", [["항목", "내용"], ["브랜드 및 제품", f"{state.get('brand') or '모름'} / {state.get('category') or '-'}"],
                    ["모델명", state.get("model_code") or "미확인"],
                    ["선택한 에러코드", state.get("error_code") or "미선택"],
-                   ["식별한 장애", fault.get("name") or "미확인"],
+                   ["식별한 장애", "원인 미확인 (전문 점검 필요)" if v.get("safety_triggers") else fault.get("name") or "미확인"],
                    ["상담에서 확인한 코드", fault.get("error_code") or "미확인"]]),
         ("paragraph", "최초 증상: " + (state.get("symptom") or "미입력")),
     ]
@@ -139,14 +157,16 @@ def build_report_blocks(state: AgentState, now: datetime) -> list[tuple]:
     for title, paragraphs in _detail_sections(state):
         blocks.append(("heading", title, 2))
         blocks.extend(("paragraph", text) for text in paragraphs)
-    blocks.append(("heading", "참고한 공식 자료와 발췌", 2))
     refs = _references(state)
+    blocks.append(("heading", "근거 확인 상태" if v.get("safety_triggers") and not refs else "참고한 공식 자료와 발췌", 2))
     if not refs:
-        blocks.append(("paragraph", "이 결과에 연결된 공식 근거가 없습니다. 원인이나 수리 방법을 확정하지 않습니다."))
+        blocks.append(("paragraph", _evidence_status(state)))
     for e in refs:
         blocks += [("heading", f"근거 {e['id']}", 3), ("paragraph", _cite(e)),
                    ("paragraph", "적용 범위: " + e.get("scope", "본문의 적용 조건 확인 필요")),
                    ("paragraph", "검색 자료 발췌\n" + e["text"].strip())]
+    if refs and v.get("safety_triggers"):
+        blocks.append(("paragraph", "위 자료는 문제 설명과 사전 대응의 근거입니다. 사용 중지와 AS 안내는 위험 예방을 위한 별도 판단입니다."))
     return blocks
 
 
