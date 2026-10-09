@@ -18,6 +18,16 @@ variable "github_repository" {
     error_message = "Use GitHub OWNER/REPOSITORY."
   }
 }
+variable "github_owner_id" {
+  description = "Immutable numeric GitHub owner ID used by repositories created after 2026-07-15."
+  type        = string
+  default     = "165791475"
+}
+variable "github_repository_id" {
+  description = "Immutable numeric GitHub repository ID used by repositories created after 2026-07-15."
+  type        = string
+  default     = "1411123965"
+}
 variable "github_branch" {
   type    = string
   default = "main"

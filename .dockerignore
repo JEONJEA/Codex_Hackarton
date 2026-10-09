@@ -1,0 +1,13 @@
+.git
+.venv
+.env
+*.env
+__pycache__
+.pytest_cache
+data
+reports/*
+!reports/.gitkeep
+infra/mongodb/.terraform
+infra/mongodb/*.tfstate*
+infra/mongodb/terraform.tfvars
+infra/mongodb/*.tfplan

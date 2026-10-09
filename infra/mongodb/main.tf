@@ -54,6 +54,19 @@ resource "aws_ecr_repository" "mongo" {
   encryption_configuration { encryption_type = "AES256" }
 }
 
+resource "aws_ecr_repository" "api" {
+  name                 = "appliance-api"
+  image_tag_mutability = "IMMUTABLE"
+  image_scanning_configuration { scan_on_push = true }
+  encryption_configuration { encryption_type = "AES256" }
+}
+
+# The API key is synced from the GitHub Actions secret during deployment.
+resource "aws_secretsmanager_secret" "api_runtime" {
+  name                    = "appliance-api/runtime"
+  recovery_window_in_days = 7
+}
+
 # Create only the secret container; put the value with create-secret.py so that
 # passwords never appear in Terraform state or GitHub Actions.
 resource "aws_secretsmanager_secret" "mongo" {
@@ -78,8 +91,8 @@ resource "aws_iam_role_policy" "instance" {
     Version = "2012-10-17"
     Statement = [
       { Effect = "Allow", Action = ["ecr:GetAuthorizationToken"], Resource = "*" },
-      { Effect = "Allow", Action = ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"], Resource = aws_ecr_repository.mongo.arn },
-      { Effect = "Allow", Action = ["secretsmanager:GetSecretValue"], Resource = aws_secretsmanager_secret.mongo.arn }
+      { Effect = "Allow", Action = ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"], Resource = [aws_ecr_repository.mongo.arn, aws_ecr_repository.api.arn] },
+      { Effect = "Allow", Action = ["secretsmanager:GetSecretValue"], Resource = [aws_secretsmanager_secret.mongo.arn, aws_secretsmanager_secret.api_runtime.arn] }
     ]
   })
 }
@@ -141,6 +154,8 @@ resource "aws_iam_openid_connect_provider" "github" {
 }
 locals {
   oidc_provider_arn = var.github_oidc_provider_arn != null ? var.github_oidc_provider_arn : aws_iam_openid_connect_provider.github[0].arn
+  github_owner      = split("/", var.github_repository)[0]
+  github_repo_name  = split("/", var.github_repository)[1]
 }
 resource "aws_iam_role" "github" {
   name = "${var.project_name}-github"
@@ -151,7 +166,7 @@ resource "aws_iam_role" "github" {
       Condition = {
         StringEquals = {
           "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
-          "token.actions.githubusercontent.com:sub" = "repo:${var.github_repository}:ref:refs/heads/${var.github_branch}"
+          "token.actions.githubusercontent.com:sub" = "repo:${local.github_owner}@${var.github_owner_id}/${local.github_repo_name}@${var.github_repository_id}:ref:refs/heads/${var.github_branch}"
         }
       }
     }]
@@ -164,6 +179,8 @@ resource "aws_iam_role_policy" "github" {
     Statement = [
       { Effect = "Allow", Action = ["ecr:GetAuthorizationToken"], Resource = "*" },
       { Effect = "Allow", Action = ["ecr:BatchCheckLayerAvailability", "ecr:GetDownloadUrlForLayer", "ecr:BatchGetImage", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload", "ecr:PutImage", "ecr:DescribeImages"], Resource = aws_ecr_repository.mongo.arn },
+      { Effect = "Allow", Action = ["ecr:BatchCheckLayerAvailability", "ecr:GetDownloadUrlForLayer", "ecr:BatchGetImage", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload", "ecr:PutImage", "ecr:DescribeImages"], Resource = aws_ecr_repository.api.arn },
+      { Effect = "Allow", Action = ["secretsmanager:PutSecretValue"], Resource = aws_secretsmanager_secret.api_runtime.arn },
       { Effect = "Allow", Action = ["ssm:SendCommand"], Resource = ["arn:aws:ssm:${var.aws_region}::document/AWS-RunShellScript", aws_instance.mongo.arn] },
       { Effect = "Allow", Action = ["ssm:GetCommandInvocation", "ssm:CancelCommand"], Resource = "*" }
     ]

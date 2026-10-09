@@ -1,0 +1,77 @@
+name: Build and deploy Python API
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'agent/**'
+      - 'rag/**'
+      - 'docs/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'Dockerfile.api'
+      - '.dockerignore'
+      - 'scripts/api/**'
+      - '.github/workflows/api-deploy.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: appliance-ec2-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'ap-northeast-2' }}
+      AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+      ECR_REPOSITORY_URL: ${{ vars.API_ECR_REPOSITORY_URL }}
+      API_SECRET_ARN: ${{ vars.API_SECRET_ARN }}
+      MONGODB_INSTANCE_ID: ${{ vars.MONGODB_INSTANCE_ID }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENAI_MODEL: ${{ vars.OPENAI_MODEL || 'gpt-5.4-mini' }}
+      AWS_PAGER: ''
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check deployment configuration
+        run: |
+          : "${AWS_ROLE_ARN:?Set AWS_ROLE_ARN in repository Variables}"
+          : "${ECR_REPOSITORY_URL:?Set API_ECR_REPOSITORY_URL in repository Variables}"
+          : "${API_SECRET_ARN:?Set API_SECRET_ARN in repository Variables}"
+          : "${MONGODB_INSTANCE_ID:?Set MONGODB_INSTANCE_ID in repository Variables}"
+          : "${OPENAI_API_KEY:?Set OPENAI_API_KEY in repository Secrets}"
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+      - name: Store API runtime key in Secrets Manager
+        run: |
+          secret_file=$(mktemp)
+          trap 'rm -f "$secret_file"' EXIT
+          chmod 600 "$secret_file"
+          python3 -c 'import json,os,sys; json.dump({"OPENAI_API_KEY":os.environ["OPENAI_API_KEY"],"OPENAI_MODEL":os.environ["OPENAI_MODEL"]},open(sys.argv[1],"w"))' "$secret_file"
+          aws secretsmanager put-secret-value --secret-id "$API_SECRET_ARN" --secret-string "file://$secret_file" >/dev/null
+      - name: Build and push API image
+        id: image
+        run: |
+          tag="${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker build --platform linux/amd64 -f Dockerfile.api -t "$ECR_REPOSITORY_URL:$tag" .
+          docker push "$ECR_REPOSITORY_URL:$tag"
+          repository="${ECR_REPOSITORY_URL#*/}"
+          digest=$(aws ecr describe-images --repository-name "$repository" --image-ids "imageTag=$tag" --query 'imageDetails[0].imageDigest' --output text)
+          echo "uri=$ECR_REPOSITORY_URL@$digest" >> "$GITHUB_OUTPUT"
+      - name: Deploy API on the MongoDB EC2 through SSM
+        run: |
+          python3 scripts/api/send-deploy.py \
+            --instance-id "$MONGODB_INSTANCE_ID" \
+            --secret-arn "$API_SECRET_ARN" \
+            --image "${{ steps.image.outputs.uri }}"
