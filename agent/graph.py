@@ -113,15 +113,50 @@ def build_graph(
         query = " ".join(x for x in [f.get("error_code"), f.get("name"), f.get("symptom")] if x)
         started = perf_counter()
         # 모델을 확정하지 않은 상담은 해당 제조사의 제품 분류 공통 안내만 사용한다.
-        hits = await retriever.search(query, state["category"], state.get("product") or COMMON_PRODUCT,
-                                      SEARCH_TOP_K, brand=state["brand"])
+        raw_hits = await retriever.search(query, state["category"], state.get("product") or COMMON_PRODUCT,
+                                          SEARCH_TOP_K, brand=state["brand"])
         allowed_brands = {"공통"} if state["brand"] == "모름" else {state["brand"], "공통"}
         allowed_products = {COMMON_PRODUCT}
         if state.get("product"):
             allowed_products.add(state["product"])
-        hits = [h for h in hits if h["score"] >= MIN_EVIDENCE_SCORE
-                and h.get("brand") in allowed_brands and h.get("category") == state["category"]
-                and h.get("product") in allowed_products]
+
+        logged_hits = []
+        hits = []
+        for hit in raw_hits:
+            reasons = []
+            if hit["score"] < MIN_EVIDENCE_SCORE:
+                reasons.append(f"score<{MIN_EVIDENCE_SCORE}")
+            if hit.get("brand") not in allowed_brands:
+                reasons.append("brand 불일치")
+            if hit.get("category") != state["category"]:
+                reasons.append("category 불일치")
+            if hit.get("product") not in allowed_products:
+                reasons.append("product 불일치")
+            accepted = not reasons
+            logged_hits.append((hit, accepted, reasons))
+            if accepted:
+                hits.append(hit)
+
+        # API/CLI 실행 터미널에서 실제 질의, 원시 검색 순위, 근거 채택 여부를 확인한다.
+        search_log = [
+            "\n[RAG 검색]",
+            f"  query: {query}",
+            (f"  filter: brand={state['brand']}, category={state['category']}, "
+             f"product={state.get('product') or COMMON_PRODUCT}, top_k={SEARCH_TOP_K}, "
+             f"min_score={MIN_EVIDENCE_SCORE}"),
+            f"  결과: 검색 {len(raw_hits)}건 / 근거 채택 {len(hits)}건",
+        ]
+        for rank, (hit, accepted, reasons) in enumerate(logged_hits, 1):
+            status = "채택" if accepted else f"제외 ({', '.join(reasons)})"
+            search_log.append(
+                f"  [{rank}] {status} | score={hit['score']:.4f} | "
+                f"source={hit.get('source', '?')} | chunk={hit.get('chunk', '?')}"
+            )
+            text = hit.get("text", "")
+            if text:
+                search_log.append("      " + text.replace("\n", "\n      "))
+        print("\n".join(search_log), flush=True)
+
         logger.info("RAG duration_ms=%.0f hits=%d", (perf_counter() - started) * 1000, len(hits))
         evidence = [
             {"id": i, **h}
