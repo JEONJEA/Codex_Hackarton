@@ -57,9 +57,11 @@ class MongoHistory:
         )
         return result.modified_count == 1
 
-    async def begin_reply(self, thread_id: str, content: str) -> bool:
+    async def begin_reply(self, thread_id: str, content: str, *, expected_status: str = "question") -> bool:
+        if expected_status not in {"question", "done"}:
+            return False
         result = await self.collection.update_one(
-            {"_id": thread_id, "status": "question"},
+            {"_id": thread_id, "status": expected_status},
             {"$set": {"status": "processing", "updated_at": datetime.now(UTC)},
              "$push": {"messages": user_message(content)}},
         )

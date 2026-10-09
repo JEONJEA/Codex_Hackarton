@@ -57,6 +57,17 @@ class FaultResult(BaseModel):
     question: str | None = Field(description="sufficient=false일 때 추가로 물어볼 질문, 아니면 null")
 
 
+class FollowupIntent(BaseModel):
+    intent: Literal["diagnose", "explain"] = Field(
+        description="새 증상·코드·조치 실패·상태 변경은 diagnose. 기존 설명·문의 경로·상담 요약만 요청하면 explain. 모호하면 diagnose"
+    )
+
+
+class FollowupAnswer(BaseModel):
+    answer: str = Field(description="사용자의 마지막 질문에 대한 근거 기반 설명")
+    citations: list[int] = Field(description="설명에 사용한 공식 근거 번호")
+
+
 class StepEvidenceQuote(BaseModel):
     """안내 문장을 뒷받침하는 공식 발췌의 짧은 원문 인용."""
     citation_id: int = Field(description="근거 문서 번호")

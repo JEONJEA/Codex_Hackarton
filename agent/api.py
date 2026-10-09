@@ -20,7 +20,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
@@ -45,7 +45,7 @@ class SessionResponse(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    """진행 중인 상담의 추가 질문에 대한 답변."""
+    """추가 질문의 답변 또는 진단 결과 이후의 후속 메시지."""
     model_config = ConfigDict(extra="forbid")
 
     message: str = Field(min_length=1, max_length=4000)
@@ -115,6 +115,13 @@ class ChatResponse(BaseModel):
 def conversation_summary(doc: dict) -> dict:
     return {"thread_id": doc["_id"], **{key: doc.get(key) for key in
             ("title", "input", "status", "decision", "created_at", "updated_at")}}
+
+
+def can_continue(doc: dict, snapshot: Any) -> bool:
+    if doc["status"] == "question":
+        return bool(snapshot.interrupts)
+    return (doc["status"] == "done" and bool(snapshot.values.get("verdict"))
+            and not snapshot.next and not snapshot.interrupts)
 
 
 def conversation_detail(doc: dict, *, can_reply: bool) -> ConversationDetail:
@@ -216,7 +223,7 @@ def create_app(
         if doc is None:
             raise HTTPException(status_code=404, detail="상담 기록을 찾을 수 없습니다.")
         snapshot = await app.state.graph.aget_state({"configurable": {"thread_id": thread_id}})
-        can_reply = bool(snapshot.interrupts) and doc["status"] == "question"
+        can_reply = can_continue(doc, snapshot)
         return conversation_detail(doc, can_reply=can_reply)
 
     @app.get("/conversations/{thread_id}/attachments/{attachment_id}")
@@ -252,7 +259,8 @@ def create_app(
                            for a in reply.attachments if result.get("report_path")]
             doc = await app.state.history.finish(thread_id, content=reply.message, status=reply.status,
                                                   decision=reply.decision, attachments=attachments)
-            reply.conversation = conversation_detail(doc, can_reply=reply.status == "question")
+            snapshot = await app.state.graph.aget_state({"configurable": {"thread_id": thread_id}})
+            reply.conversation = conversation_detail(doc, can_reply=can_continue(doc, snapshot))
             return reply
         except PyMongoError:
             await mark_error(thread_id)
@@ -286,7 +294,7 @@ def create_app(
 
     @app.post("/chat", response_model=ChatResponse)
     async def chat(req: ChatRequest, request: Request) -> ChatResponse:
-        """질문으로 멈춘 상담만 재개한다. 새 진단은 /diagnose를 사용한다."""
+        """추가 질문을 재개하거나 완료된 진단에 후속 메시지를 추가한다."""
         graph = app.state.graph
         thread_id = req.thread_id
         config = {"configurable": {"thread_id": thread_id}}
@@ -294,11 +302,14 @@ def create_app(
         if thread_id in app.state.in_flight:
             raise HTTPException(status_code=409, detail="이 상담의 답변을 처리 중입니다.")
         snapshot = await graph.aget_state(config)
-        if not snapshot.interrupts:
-            raise HTTPException(status_code=409, detail="대기 중인 추가 질문이 없습니다. /diagnose로 새 진단을 시작해주세요.")
-        if not await app.state.history.begin_reply(thread_id, req.message):
+        doc = await app.state.history.get(thread_id)
+        if doc is None or not can_continue(doc, snapshot):
+            raise HTTPException(status_code=409, detail="이 상담의 진행 상태를 이어갈 수 없습니다. 새 상담을 시작해주세요.")
+        if not await app.state.history.begin_reply(thread_id, req.message, expected_status=doc["status"]):
             raise HTTPException(status_code=409, detail="이 상담에 답변할 수 없습니다. 상담 기록을 다시 열어주세요.")
-        return await run_and_record(thread_id, Command(resume=req.message), request)
+        payload = (Command(resume=req.message) if snapshot.interrupts
+                   else {"messages": [HumanMessage(req.message)], "followup": True})
+        return await run_and_record(thread_id, payload, request)
 
     # 채팅 화면 (web/). API 경로를 먼저 등록한 뒤 마지막에 마운트해야 /chat이 가려지지 않는다
     return app

@@ -66,12 +66,12 @@
     <div class="conversation-heading"><div><h2 id="conversation-title"></h2><div id="conversation-date" class="muted"></div></div><span id="conversation-status" class="badge"></span></div>
     <div id="product-info"></div>
     <div id="messages" aria-live="polite"></div>
-    <form id="followup-form" class="card" hidden>
-      <div class="field" style="margin-top:20px">
-        <label for="followup">추가 답변</label>
-        <textarea id="followup" rows="2" maxlength="4000" required placeholder="위 질문에 답해주세요."></textarea>
+    <form id="followup-form" class="card">
+      <div class="field">
+        <label for="followup">메시지</label>
+        <textarea id="followup" rows="2" maxlength="4000" required placeholder="추가 증상이나 궁금한 점을 입력하세요."></textarea>
       </div>
-      <div class="button-row"><button id="reply" type="submit">답변 보내기</button></div>
+      <div class="button-row"><button id="reply" type="submit">메시지 보내기</button></div>
     </form>
     <p id="readonly-note" hidden></p>
   </section>

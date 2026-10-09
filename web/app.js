@@ -1,7 +1,8 @@
 const $ = id => document.getElementById(id);
-let threadId = null, busy = false, ready = false, optionVersion = 0, historyVersion = 0;
+let threadId = null, busy = false, ready = false, optionVersion = 0, historyVersion = 0, canReply = false;
+const drafts = new Map();
 let historyItems = [], historyOffset = 0, historyLoading = false;
-const statusLabels = { new: "새 상담", processing: "처리 중", question: "답변 대기", done: "상담 완료", error: "처리 실패" };
+const statusLabels = { new: "새 상담", processing: "처리 중", question: "답변 대기", done: "결과 안내", error: "처리 실패" };
 $("api-base").value = location.protocol.startsWith("http") ? location.origin : "http://localhost:8000";
 const apiBase = () => $("api-base").value.replace(/\/+$/, "");
 const date = value => new Intl.DateTimeFormat("ko-KR", { month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(new Date(value));
@@ -9,6 +10,7 @@ function options(select, placeholder, entries) { select.replaceChildren(new Opti
 function showError(message) { $("error").textContent = message; $("error").hidden = !message; }
 function buttons() {
   for (const id of ["reply", "reload", "api-base", "new-conversation", "followup", "symptom"]) $(id).disabled = busy;
+  $("reply").disabled = $("followup").disabled = busy || !canReply;
   $("diagnose").disabled = busy || !ready;
   $("brand").disabled = $("category").disabled = busy || !ready;
   $("error-code").disabled = busy || !ready || $("error-code").options.length < 2;
@@ -16,6 +18,11 @@ function buttons() {
   document.querySelectorAll(".history-item, .attachment button").forEach(button => button.disabled = busy);
 }
 function setSelection(id) {
+  if (threadId !== id) {
+    if (threadId) drafts.set(threadId, $("followup").value);
+    $("followup").value = drafts.get(id) ?? "";
+    canReply = false;
+  }
   threadId = id;
   const url = new URL(location.href);
   if (id) url.searchParams.set("conversation", id); else url.searchParams.delete("conversation");
@@ -27,7 +34,7 @@ function newConversation() {
   ++optionVersion; // 이전 제품의 옵션 응답이 새 폼에 반영되지 않게 한다.
   setSelection(null);
   $("new-view").hidden = false; $("conversation-view").hidden = true;
-  $("followup").value = ""; $("followup-form").hidden = true;
+  $("followup").value = ""; canReply = false;
   $("status").textContent = ""; showError("");
   $("diagnosis-form").reset();
   options($("error-code"), "브랜드와 제품 분류를 먼저 선택하세요", []);
@@ -89,7 +96,7 @@ async function loadOptions(initial = false) {
     const data = await request("/options" + query);
     if (version !== optionVersion) return;
     if (initial) {
-      options($("brand"), "브랜드를 선택하세요", data.brands.map(v => ({ value: v, label: v })));
+      options($("brand"), "브랜드를 선택하세요", data.brands.filter(v => v === "LG").map(v => ({ value: v, label: v })));
       options($("category"), "제품 분류를 선택하세요", data.categories.map(v => ({ value: v, label: v })));
     } else if (brand && category) {
       const entries = data.error_codes.map(c => ({ value: c.code, label: `${c.code} — ${c.label}` }));
@@ -154,9 +161,11 @@ function renderConversation(data) {
     }
     article.append(label, bubble); return article;
   }));
-  $("followup-form").hidden = !data.can_reply; $("followup").value = "";
+  canReply = data.can_reply;
+  $("followup-form").hidden = false;
+  $("followup").placeholder = data.status === "question" ? "위 질문에 답하거나 추가 증상을 알려주세요." : "추가 증상이나 궁금한 점을 입력하세요.";
   $("readonly-note").hidden = data.can_reply;
-  $("readonly-note").textContent = data.status === "done" ? "완료된 상담 기록입니다. 다른 증상은 새 상담으로 확인해주세요." : "현재 이 상담은 기록만 볼 수 있습니다. 새 상담을 시작해주세요.";
+  $("readonly-note").textContent = "현재 이 상담의 진행 상태를 이어갈 수 없어 기록만 볼 수 있습니다. 새 상담을 시작해주세요.";
   buttons();
 }
 async function openConversation(id) {
@@ -181,13 +190,18 @@ async function download(file) {
 async function submit(path, body) {
   if (busy) return;
   busy = true; buttons(); showError(""); $("status").textContent = "확인 중…";
-  try { const data = await request(path, body); renderConversation(data.conversation); }
+  try {
+    const data = await request(path, body);
+    if (path === "/chat") { drafts.delete(threadId); $("followup").value = ""; }
+    renderConversation(data.conversation);
+    $("messages").lastElementChild?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
   catch (e) {
     showError(e.message);
     if (e.threadId) { try { renderConversation(await request(`/conversations/${encodeURIComponent(e.threadId)}`)); } catch {} }
   } finally {
     await loadHistory(); busy = false; buttons(); $("status").textContent = "";
-    if (!$("followup-form").hidden) $("followup").focus();
+    if (canReply) $("followup").focus();
   }
 }
 $("new-conversation").onclick = newConversation;
@@ -204,7 +218,7 @@ $("diagnosis-form").addEventListener("submit", event => {
   event.preventDefault(); if (!ready || busy) return;
   submit("/diagnose", { brand: $("brand").value, category: $("category").value, error_code: $("error-code").value || null, symptom: $("symptom").value.trim() || null });
 });
-$("followup-form").addEventListener("submit", event => { event.preventDefault(); const message = $("followup").value.trim(); if (message && threadId) submit("/chat", { thread_id: threadId, message }); });
+$("followup-form").addEventListener("submit", event => { event.preventDefault(); const message = $("followup").value.trim(); if (canReply && message && threadId) submit("/chat", { thread_id: threadId, message }); });
 async function initialize() {
   const selected = new URL(location.href).searchParams.get("conversation");
   await Promise.all([loadOptions(true), loadHistory()]);

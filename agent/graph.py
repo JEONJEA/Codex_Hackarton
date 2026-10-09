@@ -21,15 +21,16 @@ from . import prompts
 from .catalog import find_code
 from .config import MAX_ASKS_PER_STEP, MIN_EVIDENCE_SCORE, SEARCH_TOP_K
 from .prompts import format_evidence
-from .report import render_answer, report_attachment, write_report
+from .report import render_answer, report_attachment, write_report, service_center
 from .retriever import Retriever
 from .safety import (
     assess_user_safety,
     citations_have_grounded_quotes,
     safe_precautions,
+    unsafe_step_reason,
     safety_context_for_prompt,
 )
-from .schemas import DiagnosisRequest, FaultResult, VerdictResult
+from .schemas import DiagnosisRequest, FaultResult, VerdictResult, FollowupIntent, FollowupAnswer
 from .state import AgentState
 from .word_mcp import WordWriter
 
@@ -75,6 +76,39 @@ def build_graph(
         return out
 
     # ---------------- nodes ----------------
+    async def followup(state: AgentState) -> Command:
+        latest = next((m.text for m in reversed(state.get("messages", [])) if isinstance(m, HumanMessage)), "")
+        assessment = assess_user_safety([latest])
+        risk = assessment["urgent"] or assessment["caution"]
+        # 위험 증상은 의도 분류가 설명으로 잘못 판단하더라도 재진단한다.
+        explain = False
+        if not risk and not state.get("verdict", {}).get("safety_triggers"):
+            intent = await structured(FollowupIntent, prompts.FOLLOWUP_INTENT_PROMPT, state)
+            explain = intent.intent == "explain"
+        if explain:
+            return Command(goto="explain", update={"clarify": None, "ask_counts": {}})
+        return Command(goto="identify_fault", update={
+            "clarify": None, "ask_counts": {}, "fault": None,
+            "evidence": [], "verdict": {}, "report_path": "",
+        })
+
+    async def explain(state: AgentState) -> dict:
+        evidence = state.get("evidence", [])
+        if evidence:
+            out = await structured(FollowupAnswer, prompts.FOLLOWUP_ANSWER_PROMPT.format(
+                service_center=service_center(state.get("brand")), evidence=format_evidence(evidence)), state)
+            ids = {e["id"] for e in evidence}
+            risk = unsafe_step_reason({"instruction": out.answer}, assess_user_safety(_user_texts(state)))
+            if out.answer.strip() and out.citations and all(c in ids for c in out.citations) and not risk:
+                refs = [e for e in evidence if e["id"] in out.citations]
+                answer = out.answer + "\n\n" + "\n".join(f"[{e['id']}] {e.get('title') or e['source']} · {e.get('url', '')}" for e in refs)
+            else:
+                answer = "추가 설명을 공식 근거와 연결하지 못했습니다. 확인하고 싶은 증상이나 상황을 구체적으로 알려주세요."
+        else:
+            answer = "추가 설명에 사용할 공식 근거가 없습니다. 확인하고 싶은 증상이나 상황을 구체적으로 알려주세요."
+        return {"messages": [AIMessage(answer + "\n\n문의: " + service_center(state.get("brand")))],
+                "followup": False}
+
     def validate_input(state: AgentState) -> dict:
         """CLI·직접 그래프 호출에도 API와 동일한 조합 검증을 적용한다."""
         req = DiagnosisRequest.model_validate({k: state.get(k) for k in
@@ -86,7 +120,7 @@ def build_graph(
         """등록된 코드는 직접 조회한다. 자연어 증상·모호한 코드는 AI로 정리한다."""
         entry = find_code(state["brand"], state["category"], state.get("error_code"))
         texts = _user_texts(state)
-        if entry and len(entry["meanings"]) == 1:
+        if entry and len(entry["meanings"]) == 1 and not state.get("followup"):
             return {"fault": {"name": entry["meanings"][0], "error_code": entry["code"],
                               "symptom": "\n".join(texts) or None}, "clarify": None}
         if not any(t.strip() for t in texts):
@@ -375,7 +409,7 @@ def build_graph(
         text = f"{answer}\n\n📄 진단 결과서({attachment['filename']})를 첨부했습니다."
         # AI 메시지 = 텍스트 블록 + Word 파일 블록
         message = AIMessage(content=[{"type": "text", "text": text}, attachment])
-        return {"messages": [message], "report_path": path}
+        return {"messages": [message], "report_path": path, "followup": False}
 
     def ask_user(state: AgentState) -> Command:
         """[노드] interrupt로 사용자에게 질문하고, 답변을 대화에 추가한 뒤 질문했던 단계로 되돌아간다."""
@@ -404,6 +438,8 @@ def build_graph(
 
     g = StateGraph(AgentState)
     g.add_node("validate_input", validate_input)
+    g.add_node("followup", followup, destinations=("identify_fault", "explain"))
+    g.add_node("explain", explain)
     g.add_node("identify_fault", identify_fault)
     g.add_node("retrieve", retrieve)
     g.add_node("judge", judge)
@@ -411,7 +447,9 @@ def build_graph(
     g.add_node("respond", respond)
     g.add_node("ask_user", ask_user, destinations=("identify_fault",))
 
-    g.add_edge(START, "validate_input")
+    g.add_conditional_edges(START, lambda state: "followup" if state.get("followup") else "validate_input",
+                            ["followup", "validate_input"])
+    g.add_edge("explain", END)
     g.add_edge("validate_input", "identify_fault")
     g.add_conditional_edges("identify_fault", after("identify_fault", "retrieve", fallback="judge"),
                             ["ask_user", "retrieve", "judge"])

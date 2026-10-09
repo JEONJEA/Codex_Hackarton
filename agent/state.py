@@ -81,3 +81,4 @@ class AgentState(TypedDict, total=False):
     clarify: Clarify | None
     ask_counts: dict[str, int]
     report_path: str  # 진단 결과서 .docx 경로 (서버 보관용)
+    followup: bool  # 완료된 진단에 새 메시지를 추가한 경우

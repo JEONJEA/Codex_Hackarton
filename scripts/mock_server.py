@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agent.api import create_app  # noqa: E402
 from agent.graph import build_graph  # noqa: E402
-from agent.schemas import FaultResult, StepEvidenceQuote, StepOut, VerdictResult  # noqa: E402
+from agent.schemas import FaultResult, StepEvidenceQuote, StepOut, VerdictResult, FollowupIntent, FollowupAnswer  # noqa: E402
 from agent.word_mcp import WordMCP  # noqa: E402
 from rag.documents import iter_documents, load_chunks  # noqa: E402
 
@@ -38,6 +38,13 @@ class MockLLM:
                 owner.calls.append(schema.__name__)
                 system, text = messages[0].text, messages[-1].text
                 user = "\n".join(line for line in text.splitlines() if line.startswith("사용자:"))
+                if schema is FollowupIntent:
+                    latest = user.splitlines()[-1] if user else ""
+                    return FollowupIntent(intent="explain" if any(x in latest for x in ["뜻", "설명", "센터", "요약"]) else "diagnose")
+                if schema is FollowupAnswer:
+                    match = re.search(r"\[(\d+)\]", system)
+                    return FollowupAnswer(answer="기존 공식 자료를 바탕으로 설명하는 목 응답입니다. 실제 진단은 아닙니다.",
+                                          citations=[int(match.group(1))] if match else [])
                 if schema is FaultResult:
                     specific = any(x in user for x in ["안 나", "물이", "소리", "타는 냄새", "설치", "냉방", "난방"])
                     return FaultResult(fault_name=user if specific else None, error_code=None,

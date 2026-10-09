@@ -4,7 +4,7 @@ import { extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const WEB_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)));
-const API_BASE_URL = (process.env.API_BASE_URL ?? "http://127.0.0.1:8000").replace(/\/+$/, "");
+const API_BASE_URL = (process.env.API_BASE_URL ?? "http://54.116.144.177:8000").replace(/\/+$/, "");
 const PORT = Number.parseInt(process.env.PORT ?? "3000", 10);
 const HOST = process.env.HOST ?? "0.0.0.0";
 

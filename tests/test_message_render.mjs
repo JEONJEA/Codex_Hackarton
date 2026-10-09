@@ -38,3 +38,75 @@ test('사용자 HTML과 javascript 주소를 실행 가능한 요소로 만들�
   assert.equal(user.textContent, text);
   assert.equal(user.children.length, 0);
 });
+
+function appContext() {
+  const nodes = new Map();
+  const get = id => {
+    if (!nodes.has(id)) {
+      const node = new Element('div');
+      node.options = []; node.hidden = false;
+      node.addEventListener = () => {}; node.setAttribute = () => {};
+      node.replaceChildren = (...children) => { node.children = children; };
+      node.focus = () => {}; node.scrollIntoView = () => {};
+      nodes.set(id, node);
+    }
+    return nodes.get(id);
+  };
+  const ctx = vm.createContext({
+    URL, URLSearchParams, Intl, Date, Map,
+    location: { protocol: 'http:', origin: 'http://localhost', href: 'http://localhost/' },
+    history: { replaceState() {} },
+    document: {
+      getElementById: get, querySelectorAll: () => [],
+      createElement: tag => { const n = new Element(tag); n.setAttribute = () => {}; return n; },
+      createTextNode: text => { const n = new Element('#text'); n.textContent = text; return n; },
+    },
+  });
+  vm.runInContext(source.slice(0, source.lastIndexOf('initialize();')), ctx);
+  vm.runInContext('loadHistory = async () => {};', ctx);
+  return { ctx, get };
+}
+
+const conversation = (id, canReply = true) => ({ thread_id: id, title: 'LG 에어컨',
+  created_at: '2026-10-09T00:00:00Z', status: 'done', input: {}, messages: [], can_reply: canReply });
+
+test('결과 이후 입력창을 표시하고 서버의 답변 가능 상태를 따른다', () => {
+  const { ctx, get } = appContext();
+  ctx.renderConversation(conversation('one'));
+  assert.equal(get('followup-form').hidden, false);
+  assert.equal(get('followup').disabled, false);
+  assert.equal(get('reply').disabled, false);
+  ctx.renderConversation(conversation('one', false));
+  assert.equal(get('followup-form').hidden, false);
+  assert.equal(get('reply').disabled, true);
+  assert.equal(get('readonly-note').hidden, false);
+});
+
+test('전송 실패·오류 기록 재조회에도 입력을 보존한다', async () => {
+  const { ctx, get } = appContext();
+  ctx.renderConversation(conversation('one'));
+  get('followup').value = '조치해도 계속 떠요';
+  ctx.failedDoc = conversation('one', false);
+  vm.runInContext(`request = async (path) => {
+    if (path === '/chat') { const error = new Error('실패'); error.threadId = 'one'; throw error; }
+    return failedDoc;
+  };`, ctx);
+  await ctx.submit('/chat', { thread_id: 'one', message: '조치해도 계속 떠요' });
+  assert.equal(get('followup').value, '조치해도 계속 떠요');
+});
+
+test('성공한 메시지만 입력을 비우고 상담별 초안을 보존한다', async () => {
+  const { ctx, get } = appContext();
+  ctx.renderConversation(conversation('one'));
+  get('followup').value = '첫 상담 초안';
+  ctx.renderConversation(conversation('two'));
+  get('followup').value = '두 번째 상담 초안';
+  ctx.renderConversation(conversation('one'));
+  assert.equal(get('followup').value, '첫 상담 초안');
+  ctx.responseDoc = conversation('one');
+  vm.runInContext('request = async () => ({ conversation: responseDoc });', ctx);
+  await ctx.submit('/chat', { thread_id: 'one', message: '첫 상담 초안' });
+  assert.equal(get('followup').value, '');
+  ctx.renderConversation(conversation('two'));
+  assert.equal(get('followup').value, '두 번째 상담 초안');
+});

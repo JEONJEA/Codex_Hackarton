@@ -17,6 +17,8 @@
 #product-info { display: flex; flex-wrap: wrap; gap: 8px; padding-bottom: 20px; margin-bottom: 24px; border-bottom: 1px solid #dce1e8; }
 #product-info span { background: #e9edf6; padding: 4px 9px; border-radius: 5px; font-size: 12px; }
 #messages { display: flex; flex-direction: column; gap: 22px; }
+#followup-form { position: sticky; bottom: 12px; margin-bottom: 12px; box-shadow: 0 6px 24px #20273714; }
+#followup-form textarea { min-height: 70px; }
 .message { max-width: 92%; min-width: 0; } .message.user { align-self: flex-end; }
 .message-label { color: #626b7b; font-size: 12px; margin-bottom: 7px; } .user .message-label { text-align: right; }
 .bubble { border: 1px solid #dce1e8; background: white; padding: 16px 18px; border-radius: 14px; overflow-wrap: anywhere; }
