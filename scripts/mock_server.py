@@ -51,10 +51,18 @@ class MockLLM:
                     if match:
                         return VerdictResult(decision="SELF_FIX", summary="연결된 에어컨의 냉방·난방 모드를 맞춰주세요.",
                             reason=f"[{match.group(1)}]에 운전 모드 충돌이 설명되어 있습니다.",
+                            explanation="CH07은 냉난방 겸용 조합 제품에서 연결된 기기의 운전 모드가 서로 다를 때 나타날 수 있습니다. 이 목 응답은 화면 연동 확인용이며 실제 기기의 상태를 진단한 결과는 아닙니다.",
+                            limitations=["냉난방 겸용 조합 제품인지 확인이 필요합니다.", "목 서버의 연동 확인용 응답입니다."],
+                            evidence_citations=[int(match.group(1))],
+                            usage_status="UNKNOWN", usage_guidance="이 자료만으로 계속 사용 가능 여부를 확정하지 않습니다.", usage_citations=[],
                             steps=[StepOut(instruction="연결된 기기의 운전 모드를 냉방 또는 난방으로 일치시키세요.",
+                                           condition="냉난방 겸용 조합 제품에서 서로 다른 모드를 선택한 경우에 적용합니다.",
                                            citations=[int(match.group(1))])], dangerous_action=False, as_reason=None)
                 return VerdictResult(decision="UNDETERMINED", summary="목 서버에서 이 증상의 판단은 생략합니다.",
-                    reason="실제 진단은 공식 문서와 판단 모델이 필요합니다.", steps=[], dangerous_action=False, as_reason=None)
+                    reason="실제 진단은 공식 문서와 판단 모델이 필요합니다.", steps=[], dangerous_action=False, as_reason=None,
+                    explanation="입력과 추가 질문의 연결을 확인하는 목 응답입니다. 원인과 조치 방법은 실제 진단 서버에서 확인해야 합니다.",
+                    limitations=["목 서버는 실제 진단을 수행하지 않습니다."],
+                    usage_status="UNKNOWN", usage_guidance="목 응답으로 사용 여부를 판단할 수 없습니다.")
 
         return Runnable()
 

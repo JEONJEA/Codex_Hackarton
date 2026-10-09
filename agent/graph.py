@@ -132,6 +132,8 @@ def build_graph(
                 reasons.append("category 불일치")
             if hit.get("product") not in allowed_products:
                 reasons.append("product 불일치")
+            if not hit.get("source_verified"):
+                reasons.append("공식 출처 미확인")
             accepted = not reasons
             logged_hits.append((hit, accepted, reasons))
             if accepted:
@@ -176,6 +178,13 @@ def build_graph(
                     "reason": "고장 정보 부족" if state.get("clarify") else "검색된 공식 근거 없음",
                     "steps": [],
                     "as_reason": None,
+                    "explanation": "입력한 내용과 검색 자료만으로 실제 고장 원인이나 직접 조치할 수 있는 범위를 확인하지 못했습니다.",
+                    "limitations": ["제품 유형·모델, 발생 시점과 상황을 확인해 주세요.",
+                                    "공식 근거가 부족하므로 원인과 조치 방법을 추측하지 않습니다."],
+                    "evidence_citations": [],
+                    "usage_status": "UNKNOWN",
+                    "usage_guidance": "계속 사용해도 되는지 확인할 근거가 없습니다. 제조사에 증상과 에러코드를 전달해 사용 여부를 문의해 주세요.",
+                    "usage_citations": [],
                 }
             }
         f = state["fault"]
@@ -192,26 +201,44 @@ def build_graph(
             ),
             state,
         )
-        # 근거 번호가 없거나 존재하지 않는 번호만 인용한 단계는 버린다
+        # 인용 번호는 내용의 진실성을 보장하지 않는다. 적어도 존재하지 않는 번호는 거부한다.
         valid_ids = {e["id"] for e in evidence}
         steps = []
-        for s in out.steps:
-            cites = [c for c in s.citations if c in valid_ids]
-            if cites:
-                steps.append({"instruction": s.instruction, "citations": cites})
+        for step in out.steps:
+            if step.citations and all(c in valid_ids for c in step.citations):
+                steps.append(step.model_dump())
         decision = out.decision
+        summary, reason, explanation = out.summary, out.reason, out.explanation
+        limitations = list(out.limitations)
         if decision == "SELF_FIX" and not steps:
             decision = "UNDETERMINED"
-        return {
-            "verdict": {
-                "decision": decision,
-                "summary": out.summary,
-                "reason": out.reason,
-                "steps": steps,
-                "as_reason": out.as_reason,
-                "safety_triggers": ["전문 수리가 필요한 부품 관련 (AI 판단)"] if out.dangerous_action else [],
-            }
-        }
+            summary = "공식 근거가 연결된 조치가 없어 자가 조치 가능으로 안내하지 않았습니다. 제조사에 점검 방법을 문의해 주세요."
+            reason = "제안된 조치에 유효한 근거 번호가 없거나 조치가 제공되지 않았습니다."
+            limitations.append("검증된 자가 조치 단계 없음")
+        evidence_citations = [c for c in out.evidence_citations if c in valid_ids]
+        if not evidence_citations or len(evidence_citations) != len(out.evidence_citations):
+            decision = "UNDETERMINED"
+            summary = "문제 설명과 판단의 근거를 확인하지 못했습니다. 제조사 상담으로 적용 조건을 확인해 주세요."
+            reason = "판단 이유에 연결된 유효한 공식 근거 번호가 없습니다."
+            explanation = "검색 자료는 있지만 현재 증상에 대한 설명을 근거와 연결하지 못했습니다."
+            steps = []
+            evidence_citations = []
+            limitations.append("설명·판단에 대한 근거 연결 부족")
+        usage_citations = [c for c in out.usage_citations if c in valid_ids]
+        usage_status, usage_guidance = out.usage_status, out.usage_guidance
+        if (usage_status == "UNKNOWN" or not usage_citations or decision == "UNDETERMINED"
+                or len(usage_citations) != len(out.usage_citations)):
+            usage_status, usage_citations = "UNKNOWN", []
+            usage_guidance = "계속 사용해도 되는지 확인할 공식 근거가 충분하지 않습니다. 제조사 상담으로 사용 여부를 확인해 주세요."
+        return {"verdict": {
+            "decision": decision, "summary": summary, "reason": reason, "steps": steps,
+            "explanation": explanation, "limitations": limitations,
+            "evidence_citations": evidence_citations,
+            "usage_status": usage_status, "usage_guidance": usage_guidance,
+            "usage_citations": usage_citations,
+            "as_reason": out.as_reason if decision == "AS_REQUIRED" else None,
+            "safety_triggers": ["전문 수리가 필요한 부품 관련 (AI 판단)"] if out.dangerous_action else [],
+        }}
 
     def safety_guard(state: AgentState) -> dict:
         """[노드 6] 위험 조치·위험 증상 키워드가 있으면 LLM 판단과 무관하게 'AS 필요'로 바꾸고 위험한 조치 단계를 제거한다."""
@@ -219,19 +246,24 @@ def build_graph(
         fault = state.get("fault") or {}
         triggers = list(v.get("safety_triggers", []))
         triggers += find_triggers(
-            action_texts=[s["instruction"] for s in v["steps"]] + [fault.get("name") or ""],
+            action_texts=[" ".join(filter(None, [step["instruction"], step.get("check")]))
+                          for step in v["steps"]] + [fault.get("name") or ""],
             user_texts=_user_texts(state),
         )
         if not triggers:
             return {}
         v["safety_triggers"] = list(dict.fromkeys(triggers))
-        if v["decision"] != "AS_REQUIRED":
-            v["decision"] = "AS_REQUIRED"
-            v["summary"] = "사용자가 직접 다루면 위험한 부분이 관련되어 있어 즉시 사용을 멈추고 AS를 받으셔야 합니다."
-            v["as_reason"] = v.get("as_reason") or "안전 규칙(전원부·냉매·내부 분해·위험 증상)에 해당"
-            # 자가 조치용으로 만든 단계(덮개 열기, 청소 등)는 위험 상황에서 따라 하면 안 되므로 모두 버린다.
-            # (LLM이 처음부터 AS_REQUIRED로 판단해 만든 'AS 전 안전 조치'는 이 분기에 오지 않으므로 유지된다)
-            v["steps"] = []
+        v["decision"] = "AS_REQUIRED"
+        v["summary"] = "안전 규칙에 해당하는 증상이나 작업이 확인되어 사용 중지와 전문 점검을 우선 안내합니다."
+        v["as_reason"] = "안전 규칙에 해당: " + ", ".join(v["safety_triggers"])
+        v["reason"] = "사용자 입력 또는 제안된 작업이 시스템 안전 규칙에 해당합니다. 실제 고장 원인은 전문 점검으로 확인해야 합니다."
+        v["explanation"] = "위험 증상이나 전문 작업이 관련된 상황에서는 자가 조치나 시험 운전을 권하지 않습니다. 이 안전 안내는 시스템 규칙이며 특정 고장 원인이 확정됐다는 뜻은 아닙니다."
+        v["evidence_citations"] = []  # 대체한 안전 설명을 원래 AI 판단의 공식 인용에 연결하지 않는다.
+        v["usage_status"] = "STOP"
+        v["usage_guidance"] = "사용을 중지하고 전문 점검을 요청해 주세요. 직접 분해·수리하거나 확인을 위해 다시 가동하지 마세요."
+        v["usage_citations"] = []  # 공식 문서 인용과 시스템 안전 규칙을 구분한다.
+        # 원래 AS_REQUIRED였어도 위험 상황에서 재가동·자가 수리를 안내하지 않는다.
+        v["steps"] = []
         return {"verdict": v}
 
     async def respond(state: AgentState) -> dict:

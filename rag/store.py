@@ -5,19 +5,20 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import unicodedata
 from pathlib import Path
 
 import chromadb
 from openai import OpenAI
 
-from .documents import COMMON_BRAND, COMMON_PRODUCT, document_context, iter_documents, load_chunks
+from .documents import COMMON_BRAND, COMMON_PRODUCT, document_context, iter_documents, load_chunks, source_registry
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS_DIR = Path(os.getenv("DOCS_DIR", ROOT / "docs"))
 DATA_DIR = Path(os.getenv("DATA_DIR", ROOT / "data"))
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
 COLLECTION = "manuals"
-INDEX_VERSION = 2  # 브랜드 메타데이터가 없는 기존 색인은 다시 구성한다.
+INDEX_VERSION = 3  # 주제 폴더·한국어 정규화·출처·적용 조건 메타데이터 갱신
 
 
 class ManualStore:
@@ -79,7 +80,9 @@ class ManualStore:
         for path in iter_documents(self.docs_dir):
             source = path.relative_to(self.docs_dir).as_posix()
             current.add(source)
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            # 출처 목록 변경도 색인에 반영한다. 사용자 문서의 내용은 변경하지 않는다.
+            registration = source_registry().get(unicodedata.normalize("NFC", path.stem), {})
+            digest = hashlib.sha256(path.read_bytes() + json.dumps(registration, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
             if indexed.get(source, {}).get("sha256") == digest:
                 stats["skipped"] += 1
                 continue
@@ -130,7 +133,7 @@ class ManualStore:
         if self._col.count() == 0 or not query.strip():
             return []
         brands = [COMMON_BRAND] if brand in {None, "모름"} else [brand, COMMON_BRAND]
-        conditions = [{"brand": {"$in": brands}}]
+        conditions = [{"brand": {"$in": brands}}, {"source_verified": True}]
         if category:
             conditions.append({"category": category})
         if product:

@@ -100,6 +100,40 @@ async function loadOptions(initial = false) {
   } catch (e) { if (version === optionVersion) showError("옵션을 불러오지 못했습니다. 연결 설정에서 서버 주소를 확인해주세요.\n" + e.message); }
   finally { if (version === optionVersion) buttons(); }
 }
+function appendInline(parent, text) {
+  // HTML 삽입 없이 텍스트로 표시하고 링크는 http(s)만 허용한다.
+  for (const part of text.split(/(\*\*[^*\n]+\*\*|https?:\/\/[^\s<>]+)/g)) {
+    if (part.startsWith("**") && part.endsWith("**")) {
+      const strong = document.createElement("strong"); strong.textContent = part.slice(2, -2); parent.append(strong);
+    } else if (/^https?:\/\//.test(part)) {
+      const url = part.replace(/[.,;!?，。)）]+$/, "");
+      const link = document.createElement("a"); link.href = url; link.textContent = url;
+      link.target = "_blank"; link.rel = "noopener noreferrer"; parent.append(link, part.slice(url.length));
+    } else parent.append(document.createTextNode(part));
+  }
+}
+function renderMessage(text, role) {
+  const content = document.createElement("div"); content.className = "message-content";
+  if (role === "user") { content.textContent = text; return content; }
+  content.classList.add("formatted-message");
+  let list = null;
+  for (const line of text.split("\n")) {
+    if (!line.trim()) { list = null; continue; }
+    const heading = line.match(/^\*\*(.+)\*\*$/);
+    const numbered = line.match(/^(\d+)\.\s+(.*)$/);
+    if (heading) {
+      list = null; const title = document.createElement("h3"); title.textContent = heading[1]; content.append(title);
+    } else if (numbered) {
+      if (!list) { list = document.createElement("ol"); list.start = Number(numbered[1]); content.append(list); }
+      const item = document.createElement("li"); appendInline(item, numbered[2]); list.append(item);
+    } else if (/^\s{2,}/.test(line) && list?.lastChild) {
+      const detail = document.createElement("p"); detail.className = "step-detail"; appendInline(detail, line.trim()); list.lastChild.append(detail);
+    } else {
+      list = null; const paragraph = document.createElement("p"); appendInline(paragraph, line); content.append(paragraph);
+    }
+  }
+  return content;
+}
 function renderConversation(data) {
   setSelection(data.thread_id);
   $("new-view").hidden = true; $("conversation-view").hidden = false;
@@ -110,7 +144,7 @@ function renderConversation(data) {
     const article = document.createElement("article"); article.className = `message ${message.role === "user" ? "user" : "assistant"}`;
     const label = document.createElement("div"); label.className = "message-label"; label.textContent = `${message.role === "user" ? "나" : "가전 상담"} · ${date(message.created_at)}`;
     const bubble = document.createElement("div"); bubble.className = "bubble";
-    const content = document.createElement("p"); content.className = "message-content"; content.textContent = message.content; bubble.append(content);
+    bubble.append(renderMessage(message.content, message.role));
     for (const file of message.attachments ?? []) {
       const attachment = document.createElement("div"); attachment.className = "attachment";
       const name = document.createElement("div"); name.className = "attachment-name"; name.textContent = file.filename;
