@@ -1,5 +1,6 @@
 """주제 폴더·한국어 경로·출처 등록·색인 갱신과 검색 범위를 검증한다."""
 import unicodedata
+from pathlib import Path
 
 from rag import documents
 from rag.documents import document_context, load_chunks, official_source
@@ -23,6 +24,14 @@ def test_each_chunk_keeps_document_warning(tmp_path):
     assert len(chunks) > 1
     assert all('타는 냄새가 나면 사용을 중지' in chunk.text for chunk in chunks)
     assert all(chunk.metadata['source_verified'] for chunk in chunks)
+
+
+def test_burning_smell_manual_has_conditional_service_escalation():
+    docs_root = Path(__file__).resolve().parents[1] / 'docs'
+    path = docs_root / 'LG' / '에어컨' / '증상' / '[LG 에어컨 냄새][스탠드형] 타는 냄새가 나요.md'
+    quote = '고무 타는 냄새가 지속적으로 발생하면 차단기를 내리고 전문 서비스 매니저의 점검을 받으세요.'
+    chunks = load_chunks(path, docs_root)
+    assert any(quote in chunk.text and chunk.metadata['source_verified'] for chunk in chunks)
 
 
 def test_lookalike_domains_and_non_official_pages_are_rejected():

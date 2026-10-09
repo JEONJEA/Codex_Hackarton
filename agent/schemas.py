@@ -57,10 +57,19 @@ class FaultResult(BaseModel):
     question: str | None = Field(description="sufficient=false일 때 추가로 물어볼 질문, 아니면 null")
 
 
+class StepEvidenceQuote(BaseModel):
+    """안내 문장을 뒷받침하는 공식 발췌의 짧은 원문 인용."""
+    citation_id: int = Field(description="근거 문서 번호")
+    quote: str = Field(description="해당 근거에서 그대로 옮긴 문장 또는 일부 문장")
+
+
 class StepOut(BaseModel):
-    """조치 단계 하나와 그 근거 문서 번호."""
+    """조치 단계와 조치별 근거 문서 번호 및 원문 quote."""
     instruction: str = Field(description="사용자가 따라 할 조치 한 단계")
     citations: list[int] = Field(description="이 단계의 근거가 된 문서 번호 목록 (예: [1, 3])")
+    evidence_quotes: list[StepEvidenceQuote] = Field(
+        description="각 citation_id가 가리키는 공식 발췌에서 그대로 옮긴 짧은 근거 문장. 인용 번호마다 하나 이상"
+    )
     condition: str | None = Field(default=None, description="공식 문서에 명시된 적용 조건·주의사항. 없으면 null")
     check: str | None = Field(default=None, description="조치 후 확인할 변화. 공식 근거가 없으면 null")
     stop_condition: str | None = Field(default=None, description="조치를 중단하고 AS로 전환할 기준. 근거가 없으면 null")
@@ -73,7 +82,7 @@ class VerdictResult(BaseModel):
     )
     summary: str = Field(description="사용자가 먼저 이해할 결론과 다음 행동")
     reason: str = Field(description="이 판단을 내린 근거 설명 (문서 번호 인용)")
-    steps: list[StepOut] = Field(description="SELF_FIX일 때 단계별 조치, 그 외에는 AS 전 안전 조치만 (없으면 빈 목록)")
+    steps: list[StepOut] = Field(description="판정과 무관하게, 공식 근거가 뒷받침하는 사용자 안전 선행 조치. UNDETERMINED 또는 AS_REQUIRED에서도 조건부 조치를 포함할 수 있음")
     dangerous_action: bool = Field(
         description="해결에 전원부·냉매·내부 분해·배선 등 사용자가 다루면 위험한 조치가 필요하면 true"
     )
@@ -81,6 +90,8 @@ class VerdictResult(BaseModel):
     explanation: str = Field(default="", description="코드·증상 의미와 사용자 상황을 연결한 쉬운 설명. 확인되지 않은 원인은 단정하지 않음")
     limitations: list[str] = Field(default_factory=list, description="미확인 모델·설치 상황·부족한 근거와 판단 한계")
     evidence_citations: list[int] = Field(default_factory=list, description="문제 설명과 판단 이유에 실제로 사용한 근거 번호")
+    evidence_quotes: list[StepEvidenceQuote] = Field(default_factory=list, description="각 판단 근거 인용에서 그대로 옮긴 원문 구절")
     usage_status: Literal["STOP", "CONDITIONAL", "UNKNOWN"] = Field(default="UNKNOWN", description="사용 중지 / 공식 조건에 따른 사용 / 판단 불가")
     usage_guidance: str = Field(default="", description="사용 여부의 조건과 이유. 사용 가능을 추측하지 않음")
     usage_citations: list[int] = Field(default_factory=list, description="사용 여부를 뒷받침하는 근거 번호")
+    usage_quotes: list[StepEvidenceQuote] = Field(default_factory=list, description="사용 여부 인용 문서에서 그대로 옮긴 근거 문구")

@@ -41,6 +41,7 @@ class Step(TypedDict):
     """사용자에게 안내할 조치 단계 하나."""
     instruction: str
     citations: list[int]
+    evidence_quotes: list[dict]
     condition: str | None
     check: str | None
     stop_condition: str | None
@@ -54,12 +55,15 @@ class Verdict(TypedDict, total=False):
     steps: list[Step]
     as_reason: str | None
     safety_triggers: list[str]
+    safety_notes: list[str]
     explanation: str
     limitations: list[str]
     evidence_citations: list[int]
+    evidence_quotes: list[dict]
     usage_status: Literal["STOP", "CONDITIONAL", "UNKNOWN"]
     usage_guidance: str
     usage_citations: list[int]
+    usage_quotes: list[dict]
 
 
 class AgentState(TypedDict, total=False):

@@ -10,7 +10,7 @@ from langchain_core.messages import HumanMessage, AIMessage
 import agent.graph as graph_module
 from agent.graph import build_graph
 from agent.report import build_report_blocks, render_answer
-from agent.schemas import VerdictResult, StepOut, FaultResult
+from agent.schemas import VerdictResult, StepEvidenceQuote, StepOut, FaultResult
 from agent.prompts import JUDGE_PROMPT, format_evidence
 from datetime import datetime
 
@@ -20,15 +20,31 @@ EVIDENCE = {"text": "연결된 냉난방 겸용 기기의 운전 모드를 일�
             "scope": "냉난방 겸용 조합 제품", "source_verified": True}
 
 
+def make_step(instruction, citations=None, quote=None, **changes):
+    citations = [1] if citations is None else citations
+    quote = EVIDENCE["text"] if quote is None else quote
+    quote_values = [quote] if isinstance(quote, str) else quote
+    return StepOut(instruction=instruction, citations=citations,
+                   evidence_quotes=[StepEvidenceQuote(citation_id=c, quote=q)
+                                    for c in citations for q in quote_values], **changes)
+
+
 def verdict(**changes):
     values = dict(decision="SELF_FIX", summary="모드를 일치시켜 주세요.", reason="[1]에 모드 충돌 조치가 있습니다.",
                   explanation="연결된 기기의 모드가 다르면 CH07이 나타날 수 있습니다.",
-                  evidence_citations=[1], limitations=["조합 제품 여부 미확인"],
-                  steps=[StepOut(instruction="연결된 기기의 운전 모드를 일치시키세요.", citations=[1],
-                                 condition="냉난방 겸용 조합 제품에서 적용")],
+                  evidence_citations=[1], evidence_quotes=[StepEvidenceQuote(citation_id=1, quote=EVIDENCE["text"])],
+                  limitations=["조합 제품 여부 미확인"],
+                  steps=[make_step("연결된 기기의 운전 모드를 일치시키세요.",
+                                   condition="냉난방 겸용 조합 제품에서 적용")],
                   usage_status="CONDITIONAL", usage_guidance="모드를 맞춘 뒤 사용할 수 있습니다.",
-                  usage_citations=[], dangerous_action=False, as_reason=None)
+                  usage_citations=[], usage_quotes=[], dangerous_action=False, as_reason=None)
     values.update(changes)
+    if values.get("evidence_citations") and not values.get("evidence_quotes"):
+        values["evidence_quotes"] = [StepEvidenceQuote(citation_id=c, quote=EVIDENCE["text"])
+                                      for c in values["evidence_citations"]]
+    if values.get("usage_citations") and not values.get("usage_quotes"):
+        values["usage_quotes"] = [StepEvidenceQuote(citation_id=c, quote=EVIDENCE["text"])
+                                  for c in values["usage_citations"]]
     return VerdictResult(**values)
 
 
@@ -76,13 +92,13 @@ def test_detail_and_usage_need_separate_evidence(tmp_path, monkeypatch):
     assert state["verdict"]["usage_status"] == "UNKNOWN"
     assert "사용할 수 있습니다" not in state["verdict"]["usage_guidance"]
     answer = render_answer(state)
-    for text in ["문제 설명과 판단 이유", "적용 조건", "확인되지 않은 사항", EVIDENCE["url"]]:
+    for text in ["판단 이유", "적용 조건", "판단의 한계와 주의사항", EVIDENCE["url"]]:
         assert text in answer
     assert state["verdict"]["steps"][0]["check"] is None
 
 
 def test_invalid_step_citation_rewrites_conclusion(tmp_path, monkeypatch):
-    state, _ = run_graph(tmp_path, monkeypatch, verdict(steps=[StepOut(instruction="가짜 조치", citations=[999])]))
+    state, _ = run_graph(tmp_path, monkeypatch, verdict(steps=[make_step("가짜 조치", citations=[999])]))
     v = state["verdict"]
     assert v["decision"] == "UNDETERMINED" and not v["steps"]
     assert v["summary"] != "모드를 일치시켜 주세요."
@@ -108,24 +124,27 @@ def test_unverified_source_is_not_official_evidence(tmp_path, monkeypatch):
     assert not state["evidence"] and not llm.calls
 
 
-def test_dangerous_symptom_removes_even_as_restarting_steps(tmp_path, monkeypatch):
-    output = verdict(decision="AS_REQUIRED", as_reason="점검 필요",
-                     steps=[StepOut(instruction="냉방을 다시 켜보세요.", citations=[1])])
-    state, _ = run_graph(tmp_path, monkeypatch, output, symptom="타는 냄새가 나요")
+def test_urgent_symptom_stops_use_but_keeps_safe_official_step_and_judge_decision(tmp_path, monkeypatch):
+    smoke_evidence = {**EVIDENCE, "text": "연기가 나면 제품을 사용하지 말고 전문 점검을 요청하세요. 창문을 열어 환기하세요."}
+    output = verdict(decision="SELF_FIX", steps=[
+        make_step("창문을 열어 실내를 환기해 주세요.", quote="창문을 열어 환기하세요."),
+        make_step("에어컨을 다시 켜보세요.", quote="연기가 나면 제품을 사용하지 말고 전문 점검을 요청하세요."),
+    ], evidence_quotes=[StepEvidenceQuote(citation_id=1, quote=smoke_evidence["text"])])
+    state, _ = run_graph(tmp_path, monkeypatch, output, hits=[smoke_evidence], symptom="에어컨에서 연기가 나요")
     v = state["verdict"]
-    assert v["decision"] == "AS_REQUIRED" and v["usage_status"] == "STOP"
-    assert not v["steps"] and not v["usage_citations"]
-    assert not v["evidence_citations"]
-    assert "다시 켜보세요" not in render_answer(state)
-    assert "시스템 안전 규칙" not in render_answer(state)
-    assert "타는 냄새" in render_answer(state)
+    assert v["decision"] == "SELF_FIX" and v["usage_status"] == "STOP"
+    assert [step["instruction"] for step in v["steps"]] == ["창문을 열어 실내를 환기해 주세요."]
+    assert "에어컨을 다시 켜보세요" not in render_answer(state)
+    assert "급박 위험: 연기" in v["safety_triggers"]
 
 
-def test_dangerous_action_cannot_survive_original_as_verdict(tmp_path, monkeypatch):
-    state, _ = run_graph(tmp_path, monkeypatch, verdict(decision="AS_REQUIRED",
-                            steps=[StepOut(instruction="배선을 교체하세요", citations=[1])]))
+def test_direct_repair_step_is_removed_without_guard_overriding_judge(tmp_path, monkeypatch):
+    state, _ = run_graph(tmp_path, monkeypatch, verdict(decision="AS_REQUIRED", as_reason="전문 점검 필요",
+                            steps=[make_step("기판을 분해해 배선을 교체하세요.")]))
     assert not state["verdict"]["steps"]
-    assert state["verdict"]["usage_status"] == "STOP"
+    assert state["verdict"]["decision"] == "AS_REQUIRED"
+    assert state["verdict"]["usage_status"] == "UNKNOWN"
+    assert "조치 차단" in " ".join(state["verdict"]["safety_triggers"])
 
 
 def test_report_keeps_questions_and_only_cited_documents():
@@ -140,8 +159,11 @@ def test_report_keeps_questions_and_only_cited_documents():
 
 def test_prompt_formats_without_brace_or_contract_errors():
     text = JUDGE_PROMPT.format(brand="LG", category="에어컨", product="미상", fault_name="모드 충돌",
-                              error_code="CH07", symptom="", evidence=format_evidence([{"id": 1, **EVIDENCE}]))
-    assert "stop_condition" in text and "적용 범위" in text
+                              error_code="CH07", symptom="", safety_context="급박 신호 없음",
+                              evidence=format_evidence([{"id": 1, **EVIDENCE}]))
+    assert "stop_condition" in text and "적용 범위" in text and "evidence_quotes" in text
+    assert "판정과 선행 조치의 제공 여부는 별도로 결정한다" in text
+    assert "안전한 확인·환기 단계가 있다는 이유만으로 SELF_FIX로 분류하지 않는다" in text
 
 
 def test_usage_with_valid_citation_remains_conditional(tmp_path, monkeypatch):
@@ -184,151 +206,199 @@ def test_mock_ch07_uses_same_extended_output(tmp_path, monkeypatch):
     assert '목 응답' in state['verdict']['explanation']
 
 
-@pytest.mark.parametrize("symptom", [
-    "연기가 나요", "타는 냄새가 나요", "탄 냄새가 납니다", "탄내가 나요",
-    "불꽃이 보여요", "스파크가 나요", "감전됐어요", "누전이 의심돼요",
-    "만지면 찌릿해요", "가스 냄새가 나요", "냉매 누출이 보여요", "폭발했어요", "화재가 났어요",
-])
-@pytest.mark.parametrize("has_evidence", [True, False])
-def test_risk_guidance_is_symptom_based_with_or_without_documents(tmp_path, monkeypatch, symptom, has_evidence):
-    from agent.safety import DANGEROUS_SYMPTOMS
-    state, _ = run_graph(tmp_path, monkeypatch, symptom=symptom, hits=[EVIDENCE] if has_evidence else [])
-    v = state["verdict"]
-    assert v["decision"] == "AS_REQUIRED" and v["usage_status"] == "STOP"
-    assert not v["steps"] and not v["usage_citations"] and not v["evidence_citations"]
-    answer = render_answer(state)
-    assert any(kw in v["explanation"] for kw in DANGEROUS_SYMPTOMS if kw in symptom)
-    for forbidden in ["안전 규칙", "모드를 일치", "사용 여부를 문의", "CH07 안내", "이 결과에 연결된 공식 근거가 없습니다"]:
-        assert forbidden not in answer
-    assert "다시 가동" in answer and "직접 분해·수리하지 마세요" in answer
-    assert "원인이나 수리 방법" in answer
-
-
-def test_risk_replaces_unverified_claims_and_conflicting_limits(tmp_path, monkeypatch):
-    output = verdict(summary="전원부 고장입니다", explanation="전원부 고장으로 연기가 납니다",
-                     reason="모드를 변경하면 안전합니다", limitations=["계속 사용해도 됩니다"],
-                     as_reason="냉매 부족입니다", usage_citations=[1])
-    state, _ = run_graph(tmp_path, monkeypatch, output, symptom="연기가 나요")
-    # Word의 제품 정보 표에 포함되는 AI 추정 장애명도 확정 원인처럼 표시하지 않는다.
-    state["fault"]["name"] = "전원부 고장입니다"
-    answer = render_answer(state)
-    blocks = build_report_blocks(state, datetime(2026, 10, 9))
-    report = "\n".join(str(b) for b in blocks)
-    for text in ["전원부 고장", "모드를 변경", "계속 사용해도", "냉매 부족", "CH07 안내"]:
-        assert text not in answer and text not in report
-    assert state["verdict"]["limitations"] == []
-
-
-def test_risk_sections_are_shared_without_repeated_guidance(tmp_path, monkeypatch):
-    from agent.report import _detail_sections, _evidence_status
-    state, _ = run_graph(tmp_path, monkeypatch, symptom="타는 냄새와 스파크가 나요")
-    answer = render_answer(state)
-    blocks = build_report_blocks(state, datetime(2026, 10, 9))
-    paragraphs = [b[1] for b in blocks if b[0] == "paragraph"]
-    assert "타는 냄새" in state["verdict"]["explanation"]
-    assert "스파크" in state["verdict"]["explanation"]
-    assert answer.count("사용을 중지해 주세요") == 1
-    assert answer.count("전문 점검이 필요한 이유") == 1
-    assert "사용 여부와 우선 대응" not in answer
-    for title, lines in _detail_sections(state):
-        assert ("heading", title, 2) in blocks
-        for line in lines:
-            assert answer.count(line) == 1
-            assert paragraphs.count(line) == 1
-    assert _evidence_status(state) in answer and _evidence_status(state) in paragraphs
-
-
-def test_risk_in_followup_is_used_instead_of_assistant_text(tmp_path, monkeypatch):
-    state, _ = run_graph(tmp_path, monkeypatch)
-    graph = build_graph(FakeLLM(verdict()), FakeRetriever([EVIDENCE]), object())
-    state["messages"] = [AIMessage("연기나 감전 증상이 있나요?"), HumanMessage("스파크가 나요")]
-    guarded = asyncio.run(graph.nodes["safety_guard"].ainvoke(state))["verdict"]
-    assert "스파크" in guarded["explanation"]
-    assert "연기" not in guarded["explanation"] and "감전" not in guarded["explanation"]
-    assert guarded["decision"] == "AS_REQUIRED" and guarded["usage_status"] == "STOP"
-
-
-def test_action_only_risk_does_not_invent_user_symptoms(tmp_path, monkeypatch):
-    state, _ = run_graph(tmp_path, monkeypatch, verdict(dangerous_action=True), symptom="냉방이 약해요")
-    answer = render_answer(state)
-    assert "사용자가 직접 진행하기에 위험" in answer
-    assert "말씀하신" not in answer and "연기" not in answer
-    assert not state["verdict"]["steps"]
-
-
-def test_assistant_risk_question_does_not_change_normal_verdict(tmp_path, monkeypatch):
-    state, _ = run_graph(tmp_path, monkeypatch)
-    state["messages"] = [AIMessage("타는 냄새나 스파크가 있나요?"), HumanMessage("냉방 중 발생해요")]
-    graph = build_graph(FakeLLM(verdict()), FakeRetriever([EVIDENCE]), object())
-    assert asyncio.run(graph.nodes["safety_guard"].ainvoke(state)) == {}
-
-
-def test_invalid_citation_with_risk_still_stops_usage(tmp_path, monkeypatch):
-    state, _ = run_graph(tmp_path, monkeypatch,
-                         verdict(evidence_citations=[999], usage_citations=[999], explanation="고장 확정"),
-                         symptom="가스 냄새가 나요")
-    assert state["verdict"]["decision"] == "AS_REQUIRED"
-    assert state["verdict"]["usage_status"] == "STOP"
-    assert "고장 확정" not in render_answer(state)
-
-
 SMELL_EXPLANATION = "전원 코드가 헐겁게 꽂혀 있을 경우 전원 코드 및 콘센트에서 열이 발생하거나 이로 인한 타는 냄새가 발생할 수 있습니다."
-VENTILATE = "창문을 열고 충분히 환기해 주세요."
+SMELL_IDLE_QUOTE = "장시간 사용하지 않다가 다시 사용할 경우 운전 초기에 제품 내 먼지 냄새 또는 장기간 방치된 제품이 가동하면서 발생하는 매캐한 냄새 또는 타는 듯한 냄새가 일시적으로 발생할 수 있습니다."
+SMELL_VENTILATE_QUOTE = "창문을 열고 일정 시간 환기하여 사용해 주세요."
+SMELL_CORD_QUOTE = "전원 코드가 헐겁게 꽂혀 있을 경우 전원 코드 및 콘센트에서 열이 발생하거나 이로 인한 타는 냄새가 발생할 수 있습니다."
+SMELL_VISUAL_QUOTE = "그을림 또는 변형되었을 경우"
+SMELL_MULTITAP_QUOTE = "멀티탭 사용을 삼가고, 벽면 단독 콘센트에 연결하여 사용해주세요."
+SMELL_RECONNECT_QUOTE = "전원 코드를 정확하게 다시 꽂아주세요."
 SMELL_EVIDENCE = {
-    **EVIDENCE, "title": "타는 냄새 안내", "scope": "타는 냄새의 AS 전 대응",
-    "text": "타는 냄새가 나면 사용을 중지해 주세요.\n" + VENTILATE + "\n" + SMELL_EXPLANATION,
+    **EVIDENCE, "title": "타는 냄새 안내", "scope": "스탠드형 에어컨의 타는 냄새와 적용 조건",
+    "text": "\n".join([SMELL_IDLE_QUOTE, SMELL_VENTILATE_QUOTE, SMELL_CORD_QUOTE,
+                      "전원 꺼짐과 함께 타는 냄새가 나는 경우 확인해 보세요.", SMELL_VISUAL_QUOTE, SMELL_MULTITAP_QUOTE,
+                      SMELL_RECONNECT_QUOTE, SMELL_EXPLANATION]),
 }
 
 
-def test_grounded_precaution_and_explanation_survive_before_as(tmp_path, monkeypatch):
-    output = verdict(explanation=SMELL_EXPLANATION,
-                     steps=[StepOut(instruction=VENTILATE, citations=[1]),
-                            StepOut(instruction="전원 코드를 다시 꽂아주세요.", citations=[1])])
-    state, _ = run_graph(tmp_path, monkeypatch, output, hits=[SMELL_EVIDENCE], symptom="타는 냄새가 나요")
+def test_contextual_safety_distinguishes_urgent_caution_and_noncurrent_mentions():
+    from agent.safety import assess_user_safety
+
+    assert assess_user_safety(["에어컨에서 연기가 나요."])['urgent'] == ["연기"]
+    assert assess_user_safety(["콘센트가 뜨겁고 그을렸어요."])['urgent'] == ["전기적 과열·손상"]
+    smell = assess_user_safety(["타는 냄새가 나요."])
+    assert smell['urgent'] == [] and smell['caution'] == ["타는 냄새"]
+    assert assess_user_safety(["연기는 안 나고 냄새만 나요."])['urgent'] == []
+    assert assess_user_safety(["예전에 연기가 났었지만 지금은 없어졌어요."])['urgent'] == []
+    assert assess_user_safety(["만약 스파크가 나면 어떻게 하나요?"])['urgent'] == []
+    assert assess_user_safety(["타는 냄새가 나나요?"])['caution'] == []
+
+
+def test_safety_filter_checks_affirmative_actions_not_negation_words():
+    from agent.safety import assess_user_safety, unsafe_step_reason
+
+    assessment = assess_user_safety(["타는 냄새가 나요."])
+    assert unsafe_step_reason({"instruction": "전원 코드는 만지지 말고 다시 꽂으세요."}, assessment)
+    assert unsafe_step_reason({"instruction": "전원 코드를 다시 꽂지 마세요."}, assessment) is None
+    assert unsafe_step_reason({"instruction": "기판을 분해하지 마세요."}, assessment) is None
+    assert unsafe_step_reason({"instruction": "기판은 분해하지 말고 내부 배선을 교체하세요."}, assessment)
+    assert unsafe_step_reason({"instruction": "환기한 뒤 제품을 다시 켜지 마세요."}, assessment) is None
+
+
+def test_burning_smell_alone_does_not_force_as_and_rephrased_step_survives(tmp_path, monkeypatch):
+    output = verdict(
+        decision="SELF_FIX",
+        evidence_citations=[1],
+        evidence_quotes=[StepEvidenceQuote(citation_id=1, quote=SMELL_EXPLANATION)],
+        steps=[make_step("창문을 열어 실내를 환기해 주세요.", quote=SMELL_VENTILATE_QUOTE)],
+    )
+    state, _ = run_graph(tmp_path, monkeypatch, output, hits=[SMELL_EVIDENCE], symptom="에어컨에서 타는 냄새가 나요.")
     v = state["verdict"]
-    assert v["decision"] == "AS_REQUIRED" and v["usage_status"] == "STOP"
-    assert [s["instruction"] for s in v["steps"]] == [VENTILATE]
-    assert SMELL_EXPLANATION in v["explanation"] and v["evidence_citations"] == [1]
-    assert not v["usage_citations"]
+    assert v["decision"] == "SELF_FIX"
+    assert v["usage_status"] == "STOP"
+    assert [step["instruction"] for step in v["steps"]] == ["창문을 열어 실내를 환기해 주세요."]
+    assert "급박 위험" not in " ".join(v["safety_triggers"])
+    assert "주의 증상: 타는 냄새" in v["safety_triggers"]
+
+
+def test_undetermined_can_keep_grounded_precheck_for_ambiguous_gas_smell(tmp_path, monkeypatch):
+    quote = "원인을 알 수 없는 가스 냄새가 나거나 에어컨 파손이 의심된다면, 즉시 모든 창문을 열고 실내 공기를 충분히 환기합니다."
+    gas_evidence = {
+        **EVIDENCE,
+        "text": quote,
+        "title": "LG 에어컨에서 가스 냄새가 나요",
+        "source": "LG/에어컨/증상/LG 에어컨에서 가스 냄새가 나요.md",
+        "url": "https://www.lge.co.kr/support/solutions-20150142379684",
+    }
+    output = verdict(
+        decision="UNDETERMINED",
+        summary="냄새의 발생원이 확인되지 않았습니다.",
+        explanation="주변 환경 요인과 에어컨 파손 여부가 확인되지 않았습니다.",
+        evidence_citations=[1], evidence_quotes=[StepEvidenceQuote(citation_id=1, quote=quote)],
+        usage_status="UNKNOWN", usage_citations=[], usage_quotes=[],
+        steps=[make_step("창문을 열어 실내를 환기해 주세요.", quote=quote,
+                         condition="냄새 원인을 알 수 없거나 제품 파손이 의심되는 경우")],
+    )
+    state, _ = run_graph(tmp_path, monkeypatch, output, hits=[gas_evidence], symptom="에어컨에서 가스 냄새가 나요.")
+    assert state["verdict"]["decision"] == "UNDETERMINED"
+    assert state["verdict"]["usage_status"] == "STOP"
+    assert state["verdict"]["steps"]
     answer = render_answer(state)
-    assert answer.index(VENTILATE) < answer.index("AS 안내와 전달할 정보")
-    assert "다시 꽂아주세요" not in answer and "원인을 확정하는 내용은 아닙니다" in answer
-    assert "사용 중지와 AS 안내는 위험 예방을 위한 별도 판단" in answer
-    blocks = build_report_blocks(state, datetime(2026, 10, 9))
-    assert ("paragraph", "1. " + VENTILATE + " [1]") in blocks
-    assert any(SMELL_EXPLANATION in b[1] for b in blocks if b[0] == "paragraph")
+    assert "창문을 열어 실내를 환기해 주세요." in answer
 
 
-@pytest.mark.parametrize("field,value", [
-    ("instruction", "환기한 뒤 다시 켜보세요."),
-    ("condition", "환기 후 사용해 주세요."),
-    ("check", "전원 코드를 다시 꽂아주세요."),
-    ("stop_condition", "전원부를 분해하고 환기하세요."),
-])
-def test_precaution_rejects_unsafe_text_in_every_step_field(tmp_path, monkeypatch, field, value):
-    step = {"instruction": VENTILATE, "citations": [1], field: value}
-    source = {**SMELL_EVIDENCE, "text": SMELL_EVIDENCE["text"] + "\n" + value}
-    state, _ = run_graph(tmp_path, monkeypatch, verdict(steps=[StepOut(**step)]),
-                         hits=[source], symptom="타는 냄새가 나요")
-    assert not state["verdict"]["steps"]
+def test_as_required_preserves_safe_grounded_prechecks_and_filters_reconnect(tmp_path, monkeypatch):
+    output = verdict(
+        decision="AS_REQUIRED", as_reason="전기적 이상 가능성을 배제할 수 없어 전문 점검이 필요합니다.",
+        explanation=SMELL_EXPLANATION,
+        evidence_citations=[1], evidence_quotes=[StepEvidenceQuote(citation_id=1, quote=SMELL_EXPLANATION)],
+        usage_status="UNKNOWN", usage_citations=[], usage_quotes=[],
+        steps=[
+            make_step("장기간 제품을 사용하지 않았다면 초기 먼지 냄새에 해당하는지 먼저 확인해 주세요.",
+                      quote=SMELL_IDLE_QUOTE, condition="장기간 미사용 후 운전 초기에 한정합니다."),
+            make_step("창문을 열어 환기하고, 환기 중에는 제품을 작동하지 마세요.", quote=SMELL_VENTILATE_QUOTE),
+            make_step("전원 코드·콘센트·멀티탭은 손대지 말고 겉으로 보이는 그을림이나 변형만 눈으로 확인하세요.",
+                      quote=[SMELL_CORD_QUOTE, SMELL_VISUAL_QUOTE, SMELL_MULTITAP_QUOTE]),
+            make_step("전원 코드를 다시 꽂아주세요.", quote=SMELL_RECONNECT_QUOTE),
+        ],
+    )
+    state, _ = run_graph(tmp_path, monkeypatch, output, hits=[SMELL_EVIDENCE], symptom="에어컨에서 타는 냄새가 나요.")
+    v = state["verdict"]
+    actions = [step["instruction"] for step in v["steps"]]
+    assert v["decision"] == "AS_REQUIRED"
+    assert v["usage_status"] == "STOP"
+    assert len(actions) == 3
+    assert any("장기간 제품" in action for action in actions)
+    assert any("환기" in action for action in actions)
+    assert any("눈으로 확인" in action for action in actions)
+    assert not any("다시 꽂" in action for action in actions)
+    answer = render_answer(state)
+    assert "공식 근거 기반 선행 확인 사항" in answer
+    assert "전문 점검이 필요한 이유" in answer
+    assert answer.index("공식 근거 기반 선행 확인 사항") < answer.index("AS 안내")
 
 
-@pytest.mark.parametrize("source", [
-    {**SMELL_EVIDENCE, "text": "새 제품의 플라스틱 냄새에는 " + VENTILATE},
-    {**SMELL_EVIDENCE, "text": "타는 냄새가 나면 점검을 요청하세요."},
-    {**SMELL_EVIDENCE, "source_verified": False},
-])
-def test_precaution_requires_matching_symptom_and_actual_official_text(tmp_path, monkeypatch, source):
-    state, _ = run_graph(tmp_path, monkeypatch,
-                         verdict(explanation=SMELL_EXPLANATION, steps=[StepOut(instruction=VENTILATE, citations=[1])]),
-                         hits=[source], symptom="타는 냄새가 나요")
-    assert not state["verdict"]["steps"] and not state["verdict"]["evidence_citations"]
+def test_confirmed_long_idle_condition_can_use_grounded_conditional_guidance(tmp_path, monkeypatch):
+    output = verdict(
+        usage_status="CONDITIONAL", usage_guidance="장기간 사용하지 않은 제품의 초기 냄새라면 환기 후 사용할 수 있습니다.",
+        usage_citations=[1], usage_quotes=[StepEvidenceQuote(citation_id=1, quote=SMELL_IDLE_QUOTE),
+                                          StepEvidenceQuote(citation_id=1, quote=SMELL_VENTILATE_QUOTE)],
+        steps=[make_step("창문을 열어 환기한 다음 안내된 조건에 따라 사용할 수 있습니다.", quote=SMELL_VENTILATE_QUOTE)],
+        evidence_citations=[1], evidence_quotes=[StepEvidenceQuote(citation_id=1, quote=SMELL_IDLE_QUOTE)],
+    )
+    state, _ = run_graph(tmp_path, monkeypatch, output, hits=[SMELL_EVIDENCE],
+                         symptom="에어컨을 오랜만에 켰더니 타는 냄새가 잠깐 나요.")
+    assert state["verdict"]["decision"] == "SELF_FIX"
+    assert state["verdict"]["usage_status"] == "CONDITIONAL"
+    assert state["verdict"]["usage_citations"] == [1]
 
 
-def test_precaution_retains_official_conditions_and_removes_duplicates(tmp_path, monkeypatch):
-    condition = "창문을 안전하게 열 수 있는 경우"
-    source = {**SMELL_EVIDENCE, "text": SMELL_EVIDENCE["text"] + "\n" + condition}
-    step = StepOut(instruction=VENTILATE, citations=[1], condition=condition)
-    state, _ = run_graph(tmp_path, monkeypatch, verdict(steps=[step, step]), hits=[source], symptom="타는 냄새가 나요")
-    assert len(state["verdict"]["steps"]) == 1
-    assert state["verdict"]["steps"][0]["condition"] == condition
+def test_negated_historical_or_hypothetical_hazard_does_not_force_stop(tmp_path, monkeypatch):
+    for symptom in ["연기는 안 나고 냄새만 나요.", "예전에 연기가 났었지만 지금은 없어졌어요.",
+                    "만약 스파크가 나면 어떻게 하나요?"]:
+        state, _ = run_graph(tmp_path, monkeypatch, symptom=symptom)
+        assert state["verdict"]["usage_status"] != "STOP"
+        assert not any(trigger.startswith("급박 위험:") for trigger in state["verdict"].get("safety_triggers", []))
+
+
+def test_ai_assistant_safety_question_is_not_user_report(tmp_path, monkeypatch):
+    state, _ = run_graph(tmp_path, monkeypatch)
+    state["symptom"] = None
+    state["messages"] = [AIMessage("연기나 감전 증상이 있나요?"), HumanMessage("냉방 중 발생해요")]
+    graph = build_graph(FakeLLM(verdict()), FakeRetriever([EVIDENCE]), object())
+    guarded = asyncio.run(graph.nodes["safety_guard"].ainvoke(state))["verdict"]
+    assert guarded["decision"] == state["verdict"]["decision"]
+    assert guarded["usage_status"] != "STOP"
+    assert not guarded.get("safety_triggers")
+
+
+def test_judgment_and_action_citations_are_independent(tmp_path, monkeypatch):
+    output = verdict(
+        decision="AS_REQUIRED", as_reason="전문 점검 필요", evidence_citations=[999],
+        evidence_quotes=[StepEvidenceQuote(citation_id=999, quote=EVIDENCE["text"])],
+        steps=[make_step("연결된 기기의 운전 모드를 일치시키세요.")],
+    )
+    state, _ = run_graph(tmp_path, monkeypatch, output)
+    v = state["verdict"]
+    assert v["decision"] == "UNDETERMINED"
+    assert not v["evidence_citations"]
+    assert v["steps"]
+    answer = render_answer(state)
+    assert "연결된 기기의 운전 모드를 일치시키세요." in answer
+    assert EVIDENCE["url"] in answer
+
+
+def test_web_and_word_use_same_order_and_keep_original_excerpt(tmp_path, monkeypatch):
+    output = verdict(
+        decision="AS_REQUIRED", as_reason="공식 문서가 전문 점검을 안내합니다.",
+        explanation=SMELL_EXPLANATION,
+        evidence_citations=[1], evidence_quotes=[StepEvidenceQuote(citation_id=1, quote=SMELL_EXPLANATION)],
+        usage_status="UNKNOWN", usage_citations=[], usage_quotes=[],
+        steps=[make_step("창문을 열어 실내를 환기해 주세요.", quote=SMELL_VENTILATE_QUOTE)],
+    )
+    state, _ = run_graph(tmp_path, monkeypatch, output, hits=[SMELL_EVIDENCE], symptom="타는 냄새가 나요")
+    answer = render_answer(state)
+    report = "\n".join(str(block) for block in build_report_blocks(state, datetime(2026, 10, 9)))
+    headings = ["**AS_REQUIRED (AS 필요)**", "**판단 이유**", "**현재 사용 가능 여부**", "**공식 근거 기반 선행 확인 사항**",
+                "**AS 안내**", "**공식 근거 및 출처**", "**판단의 한계와 주의사항**"]
+    positions = [answer.index(heading) for heading in headings]
+    assert positions == sorted(positions)
+    report_blocks = build_report_blocks(state, datetime(2026, 10, 9))
+    decision_position = next(i for i, block in enumerate(report_blocks)
+                             if block[0] == "paragraph" and block[1].startswith("AS_REQUIRED (AS 필요):"))
+    report_positions = [decision_position] + [next(i for i, block in enumerate(report_blocks)
+                                                  if block[0] == "heading" and block[1] == heading.replace("**", ""))
+                                              for heading in headings[1:]]
+    assert report_positions == sorted(report_positions)
+    assert "창문을 열어 실내를 환기해 주세요." in answer and "창문을 열어 실내를 환기해 주세요." in report
+    assert SMELL_VENTILATE_QUOTE in report
+    assert "사용해 주세요" in report
+
+
+def test_safety_guard_logs_reason_and_keeps_reason_visible(tmp_path, monkeypatch, caplog):
+    import logging
+    state, _ = run_graph(tmp_path, monkeypatch, symptom="에어컨에서 연기가 나요")
+    assert "급박 위험: 연기" in " ".join(state["verdict"].get("safety_triggers", []))
+    assert "사용 중지와 전문 점검" in " ".join(state["verdict"].get("safety_notes", []))
+    assert "급박 위험: 연기" in " ".join(caplog.messages)
+    assert "급박 위험 신호" in render_answer(state)

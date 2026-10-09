@@ -23,7 +23,12 @@ from .config import MAX_ASKS_PER_STEP, MIN_EVIDENCE_SCORE, SEARCH_TOP_K
 from .prompts import format_evidence
 from .report import render_answer, report_attachment, write_report
 from .retriever import Retriever
-from .safety import find_triggers, safety_guidance, safe_precautions, grounded_safety_explanation
+from .safety import (
+    assess_user_safety,
+    citations_have_grounded_quotes,
+    safe_precautions,
+    safety_context_for_prompt,
+)
 from .schemas import DiagnosisRequest, FaultResult, VerdictResult
 from .state import AgentState
 from .word_mcp import WordWriter
@@ -161,9 +166,10 @@ def build_graph(
         return {"evidence": evidence}
 
     async def judge(state: AgentState) -> dict:
-        """[노드 5] 검색된 공식 문서만 근거로 자가 조치/AS 필요/판단 불가를 판단한다. 근거 번호 없는 조치는 버린다."""
+        """[노드 5] 공식 근거·적용 조건·사용자 위험 문맥을 함께 보고 판단과 조치를 만든다."""
         evidence = state.get("evidence", [])
         if not evidence:
+            logger.warning("Judge skipped: no official RAG evidence was accepted for this diagnosis.")
             return {
                 "verdict": {
                     "decision": "UNDETERMINED",
@@ -176,12 +182,21 @@ def build_graph(
                     "limitations": ["제품 유형·모델, 발생 시점과 상황을 확인해 주세요.",
                                     "공식 근거가 부족하므로 원인과 조치 방법을 추측하지 않습니다."],
                     "evidence_citations": [],
+                    "evidence_quotes": [],
                     "usage_status": "UNKNOWN",
                     "usage_guidance": "계속 사용해도 되는지 확인할 근거가 없습니다. 제조사에 증상과 에러코드를 전달해 사용 여부를 문의해 주세요.",
                     "usage_citations": [],
+                    "usage_quotes": [],
+                    "safety_triggers": [],
+                    "safety_notes": [],
                 }
             }
         f = state["fault"]
+        assessment = assess_user_safety(_user_texts(state))
+        logger.info(
+            "Safety context for judge: urgent=%s caution=%s inactive=%s confirmed_conditions=%s",
+            assessment["urgent"], assessment["caution"], assessment["inactive"], assessment["confirmed_conditions"],
+        )
         out: VerdictResult = await structured(
             VerdictResult,
             prompts.JUDGE_PROMPT.format(
@@ -191,75 +206,163 @@ def build_graph(
                 fault_name=f.get("name"),
                 error_code=f.get("error_code") or "없음",
                 symptom=f.get("symptom") or "미입력",
+                safety_context=safety_context_for_prompt(assessment),
                 evidence=format_evidence(evidence),
             ),
             state,
         )
-        # 인용 번호는 내용의 진실성을 보장하지 않는다. 적어도 존재하지 않는 번호는 거부한다.
-        valid_ids = {e["id"] for e in evidence}
+        logger.info(
+            "Judge model output: decision=%s evidence_citations=%s evidence_quotes=%d steps=%d usage_status=%s dangerous_action=%s",
+            out.decision, out.evidence_citations, len(out.evidence_quotes), len(out.steps),
+            out.usage_status, out.dangerous_action,
+        )
+        # 판단 근거와 각 조치 근거를 별도로 확인한다. 조치 문구는 원문과 달라도
+        # 인용된 문서의 원문 quote가 실제로 존재하고 안전 필터를 통과하면 보존한다.
+        verified_evidence = [e for e in evidence if e.get("source_verified")]
+        valid_ids = {e["id"] for e in verified_evidence}
         steps = []
         for step in out.steps:
-            if step.citations and all(c in valid_ids for c in step.citations):
-                steps.append(step.model_dump())
+            value = step.model_dump()
+            if (step.citations and all(c in valid_ids for c in step.citations)
+                    and citations_have_grounded_quotes(step.citations, value["evidence_quotes"], verified_evidence)):
+                steps.append(value)
         decision = out.decision
         summary, reason, explanation = out.summary, out.reason, out.explanation
         limitations = list(out.limitations)
+        valid_usage_citations = [c for c in out.usage_citations if c in valid_ids]
+        usage_quotes = [q.model_dump() for q in out.usage_quotes]
+        usage_is_grounded = bool(valid_usage_citations) and len(valid_usage_citations) == len(out.usage_citations) and citations_have_grounded_quotes(
+            valid_usage_citations, usage_quotes, verified_evidence,
+        )
+        usage_status, usage_guidance = out.usage_status, out.usage_guidance
+        usage_citations = valid_usage_citations if usage_is_grounded else []
+        if usage_status == "CONDITIONAL" and not usage_is_grounded:
+            usage_status = "UNKNOWN"
+            usage_guidance = "사용 여부를 뒷받침하는 공식 원문 근거가 확인되지 않아 제조사에 확인이 필요합니다."
+
+        allow_documented_operation = (
+            "장기간 미사용 후 초기 사용" in assessment["confirmed_conditions"]
+            and usage_status == "CONDITIONAL"
+            and usage_is_grounded
+            and not assessment["urgent"]
+        )
+        assessment["allow_documented_operation"] = allow_documented_operation
+        steps, removed_steps = safe_precautions(steps, verified_evidence, assessment)
+        if removed_steps:
+            logger.warning("Judge removed unsafe or unsupported steps: reasons=%s count=%d", removed_steps, len(removed_steps))
         if decision == "SELF_FIX" and not steps:
+            logger.warning("Judge changed SELF_FIX to UNDETERMINED: no safe action step retained valid official evidence.")
             decision = "UNDETERMINED"
-            summary = "공식 근거가 연결된 조치가 없어 자가 조치 가능으로 안내하지 않았습니다. 제조사에 점검 방법을 문의해 주세요."
-            reason = "제안된 조치에 유효한 근거 번호가 없거나 조치가 제공되지 않았습니다."
+            summary = "안전성과 공식 근거를 함께 확인할 수 있는 자가 조치가 남지 않아 판단을 보류합니다."
+            reason = "제안된 조치에 유효한 공식 원문 근거가 없거나 안전 기준을 통과하지 못했습니다."
             limitations.append("검증된 자가 조치 단계 없음")
         evidence_citations = [c for c in out.evidence_citations if c in valid_ids]
-        if not evidence_citations or len(evidence_citations) != len(out.evidence_citations):
+        evidence_quotes = [q.model_dump() for q in out.evidence_quotes]
+        judgment_is_grounded = (
+            bool(evidence_citations)
+            and len(evidence_citations) == len(out.evidence_citations)
+            and citations_have_grounded_quotes(evidence_citations, evidence_quotes, verified_evidence)
+        )
+        if not judgment_is_grounded:
+            logger.warning(
+                "Judge changed decision to UNDETERMINED: judgment citations were not grounded; cited=%s valid=%s quotes=%d",
+                out.evidence_citations, evidence_citations, len(evidence_quotes),
+            )
             decision = "UNDETERMINED"
             summary = "문제 설명과 판단의 근거를 확인하지 못했습니다. 제조사 상담으로 적용 조건을 확인해 주세요."
             reason = "판단 이유에 연결된 유효한 공식 근거 번호가 없습니다."
             explanation = "검색 자료는 있지만 현재 증상에 대한 설명을 근거와 연결하지 못했습니다."
-            steps = []
             evidence_citations = []
+            evidence_quotes = []
             limitations.append("설명·판단에 대한 근거 연결 부족")
-        usage_citations = [c for c in out.usage_citations if c in valid_ids]
-        usage_status, usage_guidance = out.usage_status, out.usage_guidance
-        if (usage_status == "UNKNOWN" or not usage_citations or decision == "UNDETERMINED"
-                or len(usage_citations) != len(out.usage_citations)):
+        if usage_status == "UNKNOWN" or not usage_citations or decision == "UNDETERMINED":
             usage_status, usage_citations = "UNKNOWN", []
-            usage_guidance = "계속 사용해도 되는지 확인할 공식 근거가 충분하지 않습니다. 제조사 상담으로 사용 여부를 확인해 주세요."
+            usage_guidance = usage_guidance or "계속 사용해도 되는지 확인할 공식 근거가 충분하지 않습니다. 제조사 상담으로 사용 여부를 확인해 주세요."
+
+        if out.dangerous_action and decision == "SELF_FIX":
+            # LLM의 위험 작업 플래그와 SELF_FIX가 서로 모순되면 자가 조치로 단정하지 않는다.
+            logger.warning("Judge changed SELF_FIX to UNDETERMINED: dangerous_action=true contradicted the model decision.")
+            decision = "UNDETERMINED"
+            summary = "전문 작업 필요 여부와 자가 조치 안내가 서로 일치하지 않아 판단을 보류합니다."
+            reason = "판단 단계가 위험한 전문 작업을 표시했지만 자가 조치 가능으로도 분류했습니다."
+            limitations.append("전문 작업과 자가 조치 분류가 서로 일치하지 않음")
+            usage_status, usage_citations = "UNKNOWN", []
+
         return {"verdict": {
             "decision": decision, "summary": summary, "reason": reason, "steps": steps,
             "explanation": explanation, "limitations": limitations,
-            "evidence_citations": evidence_citations,
+            "evidence_citations": evidence_citations, "evidence_quotes": evidence_quotes,
             "usage_status": usage_status, "usage_guidance": usage_guidance,
             "usage_citations": usage_citations,
+            "usage_quotes": usage_quotes if usage_is_grounded else [],
             "as_reason": out.as_reason if decision == "AS_REQUIRED" else None,
-            "safety_triggers": ["전문 수리가 필요한 부품 관련 (AI 판단)"] if out.dangerous_action else [],
+            "safety_triggers": [f"조치 차단: {reason}" for reason in removed_steps],
+            "safety_notes": ([f"안전 기준에 맞지 않거나 근거 원문을 확인할 수 없는 조치 {len(removed_steps)}건을 제외했습니다."]
+                             if removed_steps else []),
         }}
 
     def safety_guard(state: AgentState) -> dict:
-        """[노드 6] 위험 조치·위험 증상 키워드가 있으면 LLM 판단과 무관하게 'AS 필요'로 바꾸고 위험한 조치 단계를 제거한다."""
+        """[노드 6] 최종 사용 안내와 조치의 안전성만 검증하고 Judge의 AS 판단은 덮어쓰지 않는다."""
         v = dict(state["verdict"])
-        fault = state.get("fault") or {}
-        triggers = list(v.get("safety_triggers", []))
-        triggers += find_triggers(
-            action_texts=[" ".join(filter(None, [step["instruction"], step.get("check")]))
-                          for step in v["steps"]] + [fault.get("name") or ""],
-            user_texts=_user_texts(state),
+        assessment = assess_user_safety(_user_texts(state))
+        evidence = [e for e in state.get("evidence", []) if e.get("source_verified")]
+        has_grounded_conditional_use = (
+            v.get("usage_status") == "CONDITIONAL"
+            and citations_have_grounded_quotes(v.get("usage_citations", []), v.get("usage_quotes", []), evidence)
         )
-        if not triggers:
-            return {}
-        v["safety_triggers"] = list(dict.fromkeys(triggers))
-        precautions = safe_precautions(v["steps"], state.get("evidence", []), v["safety_triggers"])
-        explanation, explanation_ids = grounded_safety_explanation(v, state.get("evidence", []), v["safety_triggers"])
-        v["decision"] = "AS_REQUIRED"
-        # 인용 번호의 존재만으로 기존 설명이 위험 증상까지 설명한다고 검증할 수 없다.
-        # 안전 판단으로 전환할 때는 설명·한계도 함께 교체해 원인 추정과 사용 허용을 남기지 않는다.
-        v.update(safety_guidance(v["safety_triggers"]))
-        if explanation:
-            v["explanation"] += "\n공식 자료의 설명(현재 고장 원인을 확정하는 내용은 아닙니다): " + explanation
-        v["evidence_citations"] = explanation_ids  # 원인 설명의 인용이며 안전 판단의 근거와 구분한다.
-        v["usage_status"] = "STOP"
-        v["usage_citations"] = []  # 공식 문서 인용과 시스템 안전 규칙을 구분한다.
-        # 원래 AS_REQUIRED였어도 위험 상황에서 재가동·자가 수리를 안내하지 않는다.
-        v["steps"] = precautions
+        assessment["allow_documented_operation"] = (
+            "장기간 미사용 후 초기 사용" in assessment["confirmed_conditions"]
+            and has_grounded_conditional_use
+            and not assessment["urgent"]
+        )
+        steps, removed_steps = safe_precautions(v.get("steps", []), evidence, assessment)
+        v["steps"] = steps
+
+        applied: list[str] = list(v.get("safety_triggers", []))
+        notes: list[str] = list(v.get("safety_notes", []))
+        if assessment["urgent"]:
+            applied.extend(f"급박 위험: {signal}" for signal in assessment["urgent"])
+            v["usage_status"] = "STOP"
+            v["usage_guidance"] = (
+                f"현재 {', '.join(assessment['urgent'])} 신호가 보고되어 사용을 중지해 주세요. "
+                "확인을 위해 재가동하거나 전원 연결부를 만지지 말고 전문 점검을 요청해 주세요."
+            )
+            v["usage_citations"] = []
+            v["usage_quotes"] = []
+            notes.append("현재 급박 위험 신호가 보고되어 사용 중지와 전문 점검 안내를 적용했습니다.")
+        elif assessment["caution"]:
+            applied.extend(f"주의 증상: {signal}" for signal in assessment["caution"])
+            # 주의 증상은 사용 여부를 보수적으로 안내하지만, AS 판정은 Judge 결과를 유지한다.
+            if not assessment["allow_documented_operation"]:
+                v["usage_status"] = "STOP"
+                v["usage_guidance"] = (
+                    f"현재 {', '.join(assessment['caution'])}이 보고되어 원인을 확인하기 전까지 사용과 재가동을 중지해 주세요. "
+                    "공식 근거가 있는 안전한 선행 확인 사항은 아래에 표시합니다."
+                )
+                v["usage_citations"] = []
+                v["usage_quotes"] = []
+            if assessment["allow_documented_operation"]:
+                notes.append("장기간 미사용 후 초기 사용이라는 적용 조건과 공식 사용 근거가 확인되어 해당 조건에 따른 사용 안내를 유지했습니다.")
+            else:
+                notes.append("현재 주의 증상이 있어 원인을 확인하기 전까지 재가동하지 않도록 안내했습니다. 이 증상만으로 AS 필요 여부를 확정하지 않았습니다.")
+        if removed_steps:
+            applied.extend(f"조치 차단: {reason}" for reason in removed_steps)
+            notes.append(f"안전 기준에 맞지 않거나 근거 원문을 확인할 수 없는 조치 {len(removed_steps)}건을 제외했습니다.")
+        if assessment["inactive"]:
+            notes.append("부정·가정·과거로 분류된 증상 언급은 현재 위험 신호로 처리하지 않았습니다.")
+
+        if applied:
+            v["safety_triggers"] = list(dict.fromkeys(applied))
+            v["safety_notes"] = list(dict.fromkeys(notes))
+            logger.warning(
+                "Safety guard applied: decision_preserved=%s urgent=%s caution=%s applied=%s removed_steps=%d",
+                v.get("decision"), assessment["urgent"], assessment["caution"], applied, len(removed_steps),
+            )
+            return {"verdict": v}
+        if assessment["inactive"]:
+            v["safety_notes"] = notes
+            logger.info("Safety guard found no active hazard; inactive mentions=%s", assessment["inactive"])
+            return {"verdict": v}
         return {"verdict": v}
 
     async def respond(state: AgentState) -> dict:
