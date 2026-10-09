@@ -3,7 +3,7 @@ let threadId = null, busy = false, ready = false, optionVersion = 0, historyVers
 const drafts = new Map();
 let historyItems = [], historyOffset = 0, historyLoading = false;
 const statusLabels = { new: "새 상담", processing: "처리 중", question: "답변 대기", done: "결과 안내", error: "처리 실패" };
-$("api-base").value = location.protocol.startsWith("http") ? location.origin : "http://localhost:8000";
+$("api-base").value = location.protocol.startsWith("http") ? location.origin :"http://54.116.144.177:8000";
 const apiBase = () => $("api-base").value.replace(/\/+$/, "");
 const date = value => new Intl.DateTimeFormat("ko-KR", { month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(new Date(value));
 function options(select, placeholder, entries) { select.replaceChildren(new Option(placeholder, ""), ...entries.map(e => new Option(e.label, e.value))); }
