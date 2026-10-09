@@ -72,7 +72,7 @@ if docker inspect appliance-mongodb >/dev/null 2>&1; then
   docker rename appliance-mongodb appliance-mongodb-previous
 fi
 docker run -d --name appliance-mongodb --restart unless-stopped \
-  -p 127.0.0.1:27017:27017 --stop-timeout 60 \
+  -p 27017:27017 --stop-timeout 60 \
   -v /srv/mongodb/data:/data/db -v /srv/mongodb/config:/data/configdb \
   -v "$runtime:/run/secrets/mongodb:ro" \
   -e MONGO_INITDB_ROOT_USERNAME_FILE=/run/secrets/mongodb/root_username \

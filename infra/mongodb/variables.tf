@@ -43,3 +43,13 @@ variable "data_volume_size" {
     error_message = "Data volume must be at least 20 GiB."
   }
 }
+variable "mongodb_client_cidr" {
+  description = "Single trusted API egress IPv4 CIDR allowed to connect to MongoDB, e.g. 203.0.113.25/32. Leave null to keep MongoDB closed to external clients."
+  type        = string
+  default     = null
+  nullable    = true
+  validation {
+    condition     = var.mongodb_client_cidr == null || (can(cidrnetmask(var.mongodb_client_cidr)) && try(tonumber(split("/", var.mongodb_client_cidr)[1]) >= 24, false))
+    error_message = "Set a trusted IPv4 CIDR no broader than /24; a single API address with /32 is recommended."
+  }
+}

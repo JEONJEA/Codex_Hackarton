@@ -60,7 +60,7 @@ CLI의 기존 실행에는 MongoDB가 필요하지 않습니다.
 
 인증과 전용 앱 계정이 있는 MongoDB Docker 이미지, 로컬 Compose,
 서울 리전 EC2 + 암호화 EBS + ECR + GitHub Actions 배포 구성을 제공합니다.
-이미지 빌드·인증·데이터 유지 검증 후 SSM으로 배포하며, DB 포트는 SSM 터널로 접속합니다.
+이미지 빌드·인증·데이터 유지 검증 후 SSM으로 배포합니다. 기본은 DB 외부 포트를 닫고 SSM 터널로 접속하며, 외부 API 접속은 고정 IP 제한 설정을 따로 해야 합니다.
 최초 인프라 생성과 GitHub Variables 설정은 [MongoDB AWS 배포 가이드](docs/deploy-mongodb-aws.md)를 따르세요.
 
 ### 매뉴얼 자동 색인

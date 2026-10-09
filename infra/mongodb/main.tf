@@ -37,6 +37,16 @@ resource "aws_security_group" "mongo" {
     cidr_blocks = ["0.0.0.0/0"]
   }
 }
+
+resource "aws_vpc_security_group_ingress_rule" "mongodb_api" {
+  count             = var.mongodb_client_cidr == null ? 0 : 1
+  security_group_id = aws_security_group.mongo.id
+  description       = "MongoDB from the trusted API egress address"
+  cidr_ipv4         = var.mongodb_client_cidr
+  from_port         = 27017
+  ip_protocol       = "tcp"
+  to_port           = 27017
+}
 resource "aws_ecr_repository" "mongo" {
   name                 = var.project_name
   image_tag_mutability = "IMMUTABLE"
@@ -110,6 +120,12 @@ resource "aws_instance" "mongo" {
   }
   tags       = { Name = var.project_name }
   depends_on = [aws_route_table_association.mongo, aws_iam_role_policy_attachment.ssm, aws_iam_role_policy.instance]
+}
+
+resource "aws_eip" "mongo" {
+  domain   = "vpc"
+  instance = aws_instance.mongo.id
+  tags     = { Name = "${var.project_name}-public-ip" }
 }
 resource "aws_volume_attachment" "data" {
   device_name                    = "/dev/sdf"

@@ -12,7 +12,7 @@ GitHub main push / 수동 실행
                          └─ 암호화 EBS /srv/mongodb, XFS
 ```
 
-기본 리전은 서울(`ap-northeast-2`), 서버는 `t3.small`, 데이터 디스크는 별도 암호화 `gp3` EBS 20 GiB다. EC2의 공인 IPv4는 ECR·SSM·패키지 설치용 아웃바운드 연결에 사용한다. 보안 그룹에는 인바운드 규칙이 없으며 MongoDB는 호스트의 `127.0.0.1:27017`에서만 열린다. EC2·EBS·공인 IPv4·Secrets Manager·ECR 사용 요금이 발생한다.
+기본 리전은 서울(`ap-northeast-2`), 서버는 `t3.small`, 데이터 디스크는 별도 암호화 `gp3` EBS 20 GiB다. 고정 공인 IPv4를 연결해 API의 접속 주소로 사용한다. 기본 보안 그룹은 인바운드를 닫아 두며, 외부 API 연결이 필요할 때만 `mongodb_client_cidr`에 신뢰하는 API의 고정 공인 IP(`/32` 권장)를 지정해 MongoDB 포트만 허용한다. MongoDB는 컨테이너에서 모든 인터페이스에 바인딩되지만 AWS 보안 그룹이 허용 IP를 제한한다. 인터넷 전체(`0.0.0.0/0`)는 허용하지 않는다. 공용 인터넷을 통한 MongoDB 연결은 TLS 또는 VPN을 추가하기 전까지 민감한 운영 데이터에 사용하지 않는다. EC2·EBS·공인 IPv4·Secrets Manager·ECR 사용 요금이 발생한다.
 
 ## 1. 로컬에서 실행
 

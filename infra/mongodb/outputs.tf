@@ -9,5 +9,6 @@ output "github_variables" {
 }
 output "secret_arn" { value = aws_secretsmanager_secret.mongo.arn }
 output "instance_id" { value = aws_instance.mongo.id }
+output "mongodb_public_ip" { value = aws_eip.mongo.public_ip }
 output "data_volume_id" { value = aws_ebs_volume.data.id }
 output "aws_region" { value = var.aws_region }
