@@ -28,7 +28,6 @@ from .schemas import DiagnosisRequest, FaultResult, VerdictResult
 from .state import AgentState
 from .word_mcp import WordWriter
 
-COMMON_PRODUCT = "공통"
 logger = logging.getLogger(__name__)
 
 
@@ -108,17 +107,14 @@ def build_graph(
         }
 
     async def retrieve(state: AgentState) -> dict:
-        """[노드 4] 해당 카테고리·상품(+공통) 매뉴얼을 RAG 검색하고, 유사도 기준 미만은 근거에서 제외한다."""
+        """[노드 4] 브랜드·제품 분류의 모든 문서를 검색하고, 유사도 기준 미만은 근거에서 제외한다."""
         f = state["fault"]
         query = " ".join(x for x in [f.get("error_code"), f.get("name"), f.get("symptom")] if x)
         started = perf_counter()
-        # 모델을 확정하지 않은 상담은 해당 제조사의 제품 분류 공통 안내만 사용한다.
-        raw_hits = await retriever.search(query, state["category"], state.get("product") or COMMON_PRODUCT,
-                                          SEARCH_TOP_K, brand=state["brand"])
+        # product=None이면 공통·에러코드·증상 등 모든 하위 폴더를 검색한다.
+        raw_hits = await retriever.search(query, state["category"], None,
+                                         SEARCH_TOP_K, brand=state["brand"])
         allowed_brands = {"공통"} if state["brand"] == "모름" else {state["brand"], "공통"}
-        allowed_products = {COMMON_PRODUCT}
-        if state.get("product"):
-            allowed_products.add(state["product"])
 
         logged_hits = []
         hits = []
@@ -130,8 +126,6 @@ def build_graph(
                 reasons.append("brand 불일치")
             if hit.get("category") != state["category"]:
                 reasons.append("category 불일치")
-            if hit.get("product") not in allowed_products:
-                reasons.append("product 불일치")
             accepted = not reasons
             logged_hits.append((hit, accepted, reasons))
             if accepted:
@@ -142,19 +136,20 @@ def build_graph(
             "\n[RAG 검색]",
             f"  query: {query}",
             (f"  filter: brand={state['brand']}, category={state['category']}, "
-             f"product={state.get('product') or COMMON_PRODUCT}, top_k={SEARCH_TOP_K}, "
+             f"product=전체, top_k={SEARCH_TOP_K}, "
              f"min_score={MIN_EVIDENCE_SCORE}"),
-            f"  결과: 검색 {len(raw_hits)}건 / 근거 채택 {len(hits)}건",
+            f"  결과: 검색 {len(raw_hits)}건 / 근거 채택 {len(hits)}건 / 상위 로그 {min(len(raw_hits), 5)}건",
         ]
-        for rank, (hit, accepted, reasons) in enumerate(logged_hits, 1):
+        for rank, (hit, accepted, reasons) in enumerate(logged_hits[:5], 1):
             status = "채택" if accepted else f"제외 ({', '.join(reasons)})"
+            preview = " ".join(hit.get("text", "").split())
+            if len(preview) > 20:
+                preview = preview[:20] + "…"
             search_log.append(
                 f"  [{rank}] {status} | score={hit['score']:.4f} | "
-                f"source={hit.get('source', '?')} | chunk={hit.get('chunk', '?')}"
+                f"source={hit.get('source', '?')} | chunk={hit.get('chunk', '?')} | "
+                f"preview={preview}"
             )
-            text = hit.get("text", "")
-            if text:
-                search_log.append("      " + text.replace("\n", "\n      "))
         print("\n".join(search_log), flush=True)
 
         logger.info("RAG duration_ms=%.0f hits=%d", (perf_counter() - started) * 1000, len(hits))

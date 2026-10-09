@@ -1,0 +1,8 @@
+aws_region        = "ap-northeast-2"
+project_name      = "appliance-mongodb"
+github_repository = "JEONJEA/Codex_Hackerton"
+github_branch     = "main"
+instance_type     = "t3.small"
+data_volume_size  = 20
+# If this AWS account already has the GitHub OIDC provider, reuse it:
+# github_oidc_provider_arn = "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com"

@@ -31,8 +31,8 @@ class Chunk:
 def _splitter() -> RecursiveCharacterTextSplitter:
     """매뉴얼 텍스트를 800자 단위(120자 겹침)로 자르는 분할기를 만든다."""
     return RecursiveCharacterTextSplitter(
-        chunk_size=800,
-        chunk_overlap=120,
+        chunk_size=100,
+        chunk_overlap=50,
         separators=["\n\n", "\n", ". ", "다. ", " ", ""],
     )
 
