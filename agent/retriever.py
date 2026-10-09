@@ -20,7 +20,7 @@ class Retriever(Protocol):
 
     async def search(self, query: str, category: str | None, product: str | None, k: int,
                      *, brand: str | None = None) -> list[dict]:
-        """질문과 유사한 매뉴얼 청크를 유사도와 함께 돌려준다."""
+        """유사한 청크를 돌려준다. product=None이면 브랜드·분류 내 모든 하위 폴더를 검색한다."""
         ...
 
 

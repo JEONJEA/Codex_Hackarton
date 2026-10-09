@@ -129,7 +129,7 @@ class ManualStore:
 
     def search(self, query: str, category: str | None, product: str | None, k: int = 5,
                *, brand: str | None = None) -> list[dict]:
-        """질문을 임베딩해 유사한 청크를 찾는다. 카테고리·상품(+공통 문서)으로 검색 범위를 좁힌다."""
+        """브랜드·분류 내 공식 문서를 검색한다. product=None이면 모든 하위 폴더를 포함한다."""
         if self._col.count() == 0 or not query.strip():
             return []
         brands = [COMMON_BRAND] if brand in {None, "모름"} else [brand, COMMON_BRAND]

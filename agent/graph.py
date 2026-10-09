@@ -28,7 +28,6 @@ from .schemas import DiagnosisRequest, FaultResult, VerdictResult
 from .state import AgentState
 from .word_mcp import WordWriter
 
-COMMON_PRODUCT = "공통"
 logger = logging.getLogger(__name__)
 
 
@@ -108,17 +107,14 @@ def build_graph(
         }
 
     async def retrieve(state: AgentState) -> dict:
-        """[노드 4] 해당 카테고리·상품(+공통) 매뉴얼을 RAG 검색하고, 유사도 기준 미만은 근거에서 제외한다."""
+        """[노드 4] 브랜드·제품 분류 내 모든 문서를 검색하고, 유사도·공식 출처를 검증한다."""
         f = state["fault"]
         query = " ".join(x for x in [f.get("error_code"), f.get("name"), f.get("symptom")] if x)
         started = perf_counter()
-        # 모델을 확정하지 않은 상담은 해당 제조사의 제품 분류 공통 안내만 사용한다.
-        raw_hits = await retriever.search(query, state["category"], state.get("product") or COMMON_PRODUCT,
-                                          SEARCH_TOP_K, brand=state["brand"])
+        # product=None이면 공통·주제·모델 등 하위 폴더명으로 검색 범위를 제한하지 않는다.
+        raw_hits = await retriever.search(query, state["category"], None,
+                                         SEARCH_TOP_K, brand=state["brand"])
         allowed_brands = {"공통"} if state["brand"] == "모름" else {state["brand"], "공통"}
-        allowed_products = {COMMON_PRODUCT}
-        if state.get("product"):
-            allowed_products.add(state["product"])
 
         logged_hits = []
         hits = []
@@ -130,8 +126,6 @@ def build_graph(
                 reasons.append("brand 불일치")
             if hit.get("category") != state["category"]:
                 reasons.append("category 불일치")
-            if hit.get("product") not in allowed_products:
-                reasons.append("product 불일치")
             if not hit.get("source_verified"):
                 reasons.append("공식 출처 미확인")
             accepted = not reasons
@@ -144,7 +138,7 @@ def build_graph(
             "\n[RAG 검색]",
             f"  query: {query}",
             (f"  filter: brand={state['brand']}, category={state['category']}, "
-             f"product={state.get('product') or COMMON_PRODUCT}, top_k={SEARCH_TOP_K}, "
+             f"product=전체, top_k={SEARCH_TOP_K}, "
              f"min_score={MIN_EVIDENCE_SCORE}"),
             f"  결과: 검색 {len(raw_hits)}건 / 근거 채택 {len(hits)}건",
         ]

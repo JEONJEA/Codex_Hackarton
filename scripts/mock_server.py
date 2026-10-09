@@ -20,10 +20,9 @@ from agent.api import create_app  # noqa: E402
 from agent.graph import build_graph  # noqa: E402
 from agent.schemas import FaultResult, StepOut, VerdictResult  # noqa: E402
 from agent.word_mcp import WordMCP  # noqa: E402
-from rag.documents import load_chunks  # noqa: E402
+from rag.documents import iter_documents, load_chunks  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-GUIDE = ROOT / "docs" / "LG" / "에어컨" / "공통" / "에러코드.md"
 
 
 class MockLLM:
@@ -68,15 +67,21 @@ class MockLLM:
 
 
 class MockRetriever:
-    """등록된 공식 안내 요약을 브랜드·분류·상품 범위에 맞춰 반환한다."""
+    """docs의 공식 문서를 실제 검색과 동일한 브랜드·분류·상품 범위에 맞춰 반환한다."""
     def __init__(self):
-        self.chunks = load_chunks(GUIDE, ROOT / "docs")
+        docs_root = ROOT / "docs"
+        self.chunks = [chunk for path in iter_documents(docs_root) for chunk in load_chunks(path, docs_root)]
 
     async def search(self, query, category, product, k, *, brand=None):
-        if brand != "LG" or category != "에어컨" or product not in {None, "공통"}:
+        if not query.strip():
             return []
+        brands = {"공통"} if brand in {None, "모름"} else {brand, "공통"}
+        eligible = [c for c in self.chunks if c.metadata.get("brand") in brands
+                    and c.metadata.get("source_verified")
+                    and (not category or c.metadata.get("category") == category)
+                    and (not product or c.metadata.get("product") in {product, "공통"})]
         tokens = query.upper().split()
-        ordered = sorted(self.chunks, key=lambda c: sum(t in c.text.upper() for t in tokens), reverse=True)
+        ordered = sorted(eligible, key=lambda c: sum(t in c.text.upper() for t in tokens), reverse=True)
         return [{"text": c.text, "score": 0.9, **c.metadata} for c in ordered[:k]]
 
 
