@@ -23,7 +23,7 @@ from .config import MAX_ASKS_PER_STEP, MIN_EVIDENCE_SCORE, SEARCH_TOP_K
 from .prompts import format_evidence
 from .report import render_answer, report_attachment, write_report
 from .retriever import Retriever
-from .safety import find_triggers
+from .safety import find_triggers, safety_guidance, safe_precautions, grounded_safety_explanation
 from .schemas import DiagnosisRequest, FaultResult, VerdictResult
 from .state import AgentState
 from .word_mcp import WordWriter
@@ -247,17 +247,19 @@ def build_graph(
         if not triggers:
             return {}
         v["safety_triggers"] = list(dict.fromkeys(triggers))
+        precautions = safe_precautions(v["steps"], state.get("evidence", []), v["safety_triggers"])
+        explanation, explanation_ids = grounded_safety_explanation(v, state.get("evidence", []), v["safety_triggers"])
         v["decision"] = "AS_REQUIRED"
-        v["summary"] = "안전 규칙에 해당하는 증상이나 작업이 확인되어 사용 중지와 전문 점검을 우선 안내합니다."
-        v["as_reason"] = "안전 규칙에 해당: " + ", ".join(v["safety_triggers"])
-        v["reason"] = "사용자 입력 또는 제안된 작업이 시스템 안전 규칙에 해당합니다. 실제 고장 원인은 전문 점검으로 확인해야 합니다."
-        v["explanation"] = "위험 증상이나 전문 작업이 관련된 상황에서는 자가 조치나 시험 운전을 권하지 않습니다. 이 안전 안내는 시스템 규칙이며 특정 고장 원인이 확정됐다는 뜻은 아닙니다."
-        v["evidence_citations"] = []  # 대체한 안전 설명을 원래 AI 판단의 공식 인용에 연결하지 않는다.
+        # 인용 번호의 존재만으로 기존 설명이 위험 증상까지 설명한다고 검증할 수 없다.
+        # 안전 판단으로 전환할 때는 설명·한계도 함께 교체해 원인 추정과 사용 허용을 남기지 않는다.
+        v.update(safety_guidance(v["safety_triggers"]))
+        if explanation:
+            v["explanation"] += "\n공식 자료의 설명(현재 고장 원인을 확정하는 내용은 아닙니다): " + explanation
+        v["evidence_citations"] = explanation_ids  # 원인 설명의 인용이며 안전 판단의 근거와 구분한다.
         v["usage_status"] = "STOP"
-        v["usage_guidance"] = "사용을 중지하고 전문 점검을 요청해 주세요. 직접 분해·수리하거나 확인을 위해 다시 가동하지 마세요."
         v["usage_citations"] = []  # 공식 문서 인용과 시스템 안전 규칙을 구분한다.
         # 원래 AS_REQUIRED였어도 위험 상황에서 재가동·자가 수리를 안내하지 않는다.
-        v["steps"] = []
+        v["steps"] = precautions
         return {"verdict": v}
 
     async def respond(state: AgentState) -> dict:
